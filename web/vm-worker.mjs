@@ -5,8 +5,14 @@ import { tcpOver } from './tcp.mjs';
 
 let vm;
 let shell;
+/** Program that carries the picture of the desktop. */
+let desktop;
 let proxy;
 let size;
+/** Nobody has used the machine yet. */
+let fresh = false;
+let get;
+let options;
 const post = (type, rest = {}) => postMessage({ type, ...rest });
 
 /** One record: the saved machine. */
@@ -39,6 +45,42 @@ function attach(p) {
       login();
     },
     (e) => post('error', { text: `The machine crashed: ${e.message}` }),
+  );
+}
+/** Continue from a prepared or saved machine. */
+async function run(machine) {
+  const next = await VM.restore(options, machine);
+  vm?.stop();
+  vm = next;
+  const p = vm.processes.get(machine.shell);
+  // The page that they talked to is gone.
+  for (const old of vm.processes.values()) if (old !== p) old.kill();
+  if (p) {
+    attach(p);
+    p.resize(size.rows, size.cols);
+    // Draws the prompt again.
+    p.write('\f');
+  } else login();
+}
+const prepared = async (name) => unpack(await (await get(name)).arrayBuffer());
+
+async function showDesktop(geometry) {
+  // Starting one takes long, so take a machine where it runs already. What
+  // somebody did in this one must not get lost, though.
+  if (fresh) {
+    fresh = false;
+    await prepared('desktop.bin').then(run, () => {});
+  }
+  const p = vm.spawn(['/usr/local/bin/desktop', geometry]);
+  desktop = p;
+  let errors = '';
+  p.onoutput = (data, stream) => {
+    if (stream === 2) errors += new TextDecoder().decode(data);
+    else if (p === desktop) postMessage({ type: 'screen', data }, [data.buffer]);
+  };
+  p.exit.then(
+    (code) => p === desktop && post('screen-end', { text: errors.trim().split('\n').pop() || `The desktop ended (${code})` }),
+    () => {},
   );
 }
 const login = () => attach(vm.spawn(['/bin/bash', '-l'], { tty: size }));
@@ -83,12 +125,12 @@ async function start() {
     fetch('version.json', { cache: 'no-cache' }).then((r) => r.json()),
     store('readonly', (s) => s.get('current')).catch(() => null),
   ]);
-  const get = await fetcher(files);
+  get = await fetcher(files);
   const mine = saved?.version === version;
-  const machine = mine ? saved : get('start.bin').then((r) => r.arrayBuffer()).then(unpack);
+  const machine = mine ? saved : prepared('start.bin');
   // Reported below, when it is awaited.
   if (!mine) machine.catch(() => {});
-  const options = {
+  options = {
     module: await WebAssembly.compileStreaming(get('wasmos.wasm')),
     load: async (name) => (await get(`image/${name}.gz`)).arrayBuffer(),
     // Browsers take long to compile; short commands are faster without.
@@ -100,14 +142,8 @@ async function start() {
     },
   };
   const m = await machine;
-  vm = await VM.restore(options, mine ? m.snapshot : m);
-  const p = vm.processes.get(m.shell);
-  if (p) {
-    attach(p);
-    p.resize(size.rows, size.cols);
-    // Draws the prompt again.
-    p.write('\f');
-  } else login();
+  await run(mine ? { ...m.snapshot, shell: m.shell } : m);
+  fresh = !mine;
   post('status', { text: mine ? 'Restored the saved machine' : `Started in ${Math.round(performance.now() - began)} ms` });
   void prefetch(get, next);
   setInterval(() => post('stats', vm.stats()), 2000);
@@ -121,16 +157,24 @@ onmessage = async ({ data: m }) => {
         await start();
         break;
       case 'input':
+        fresh = false;
         shell?.write(m.data);
         break;
       case 'resize':
         size = { rows: m.rows, cols: m.cols };
         shell?.resize(m.rows, m.cols);
         break;
+      case 'desktop':
+        await showDesktop(m.geometry);
+        break;
+      case 'screen':
+        desktop?.write(m.data);
+        break;
       case 'proxy':
         proxy = m.proxy;
         break;
       case 'file':
+        fresh = false;
         vm.writeFile(`/root/${m.name}`, m.data);
         post('status', { text: `Saved as /root/${m.name}` });
         break;

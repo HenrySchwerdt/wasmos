@@ -29,6 +29,10 @@ jobs:
             target
           key: cargo-${{ hashFiles('Cargo.lock', 'crates/**') }}
           restore-keys: cargo-
+      - uses: actions/cache@v4
+        with:
+          path: image-desktop
+          key: desktop-${{ hashFiles('scripts/desktop.*', 'scripts/jwmrc', 'scripts/image.sh') }}
       - run: npm ci
       - run: npm run build
       - run: npm test

@@ -33,6 +33,8 @@ pub const HEAT: usize = 1 << 13;
 const TARGETS: usize = 1 << 11;
 /// Regions per module; more per module means less overhead.
 const BATCH: usize = 24;
+/// Nanoseconds that regions wait for others at most.
+const WAIT: u64 = 20_000_000;
 /// Marks a slot that is queued or cannot be compiled.
 const NO_FUNC: u32 = u32::MAX;
 
@@ -58,6 +60,8 @@ pub struct Jit {
     /// Where indirect jumps went last: slot address, target.
     targets: [(usize, u64); TARGETS],
     queue: Vec<Queued>,
+    /// When the first one in the queue came; 0 if not known yet.
+    since: u64,
     pages: BTreeMap<u64, *mut CodePage>,
     next_page: u64,
     next_index: u32,
@@ -80,6 +84,7 @@ static mut JIT: Jit = Jit {
     heat: [0; HEAT],
     targets: [(0, 0); TARGETS],
     queue: Vec::new(),
+    since: 0,
     pages: BTreeMap::new(),
     next_page: 1,
     next_index: 0,
@@ -226,8 +231,24 @@ impl Jit {
         page.jit.id
     }
 
+    /// Called before guest code runs. Modules cost the host memory, so a few regions
+    /// wait for others.
+    pub fn tick(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let now = crate::kernel::mono_ns();
+        if self.since == 0 {
+            self.since = now;
+        }
+        if now - self.since >= WAIT {
+            self.flush();
+        }
+    }
+
     /// Hand the queued regions to the host.
     pub fn flush(&mut self) {
+        self.since = 0;
         let mut q = std::mem::take(&mut self.queue);
         q.retain(|q| {
             let live = std::iter::once(&q.page).chain(&q.deps).all(|p| self.pages.contains_key(p));

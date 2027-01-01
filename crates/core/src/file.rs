@@ -96,7 +96,8 @@ impl Drop for End {
     }
 }
 
-/// Terminal or plain streams that connect a spawned process with the host.
+/// Terminal or plain streams that connect a spawned process with the host, or
+/// with a program in the guest that holds the master of a pseudo terminal.
 pub struct Console {
     pub id: Cell<i32>,
     pub tty: bool,
@@ -106,6 +107,58 @@ pub struct Console {
     pub termios: RefCell<[u8; 44]>,
     pub size: Cell<(u16, u16)>,
     pub pgrp: Cell<i32>,
+    /// Number N of /dev/pts/N, and that file.
+    pub number: Cell<i32>,
+    pub node: RefCell<Option<InodeRef>>,
+    /// Output for the master; without one it goes to the host.
+    pub out: Option<RefCell<VecDeque<u8>>>,
+    /// Open files of the terminal side, and if there ever was one.
+    users: Cell<u32>,
+    used: Cell<bool>,
+    /// The master is closed.
+    pub hung: Cell<bool>,
+}
+
+/// An open file of a console.
+pub struct Slave(Rc<Console>);
+impl Slave {
+    pub fn new(c: &Rc<Console>) -> Slave {
+        c.users.set(c.users.get() + 1);
+        c.used.set(true);
+        Slave(c.clone())
+    }
+    pub fn console(&self) -> &Rc<Console> {
+        &self.0
+    }
+}
+impl std::ops::Deref for Slave {
+    type Target = Console;
+    fn deref(&self) -> &Console {
+        &self.0
+    }
+}
+impl Drop for Slave {
+    fn drop(&mut self) {
+        self.users.set(self.users.get() - 1);
+        bump();
+    }
+}
+
+/// The side of a pseudo terminal that a terminal program holds.
+pub struct Master(pub Rc<Console>);
+static mut HUNG_UP: Vec<Rc<Console>> = Vec::new();
+impl Drop for Master {
+    fn drop(&mut self) {
+        self.0.hung.set(true);
+        // SAFETY: single threaded, and nobody keeps a reference.
+        unsafe { (*core::ptr::addr_of_mut!(HUNG_UP)).push(self.0.clone()) };
+        bump();
+    }
+}
+/// Terminals whose master was closed since the last call.
+pub fn hung_up() -> Vec<Rc<Console>> {
+    // SAFETY: see above.
+    unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(HUNG_UP)) }
 }
 
 const ICRNL: u32 = 0o400;
@@ -116,7 +169,7 @@ const ICANON: u32 = 2;
 const ECHO: u32 = 8;
 
 impl Console {
-    pub fn new(tty: bool) -> Console {
+    pub fn new(tty: bool, pseudo: bool) -> Console {
         let mut t = [0u8; 44];
         let flags = [ICRNL | 0o2000, OPOST | ONLCR, 0o2277, ISIG | ICANON | ECHO | 0o60 | 0o100000];
         for (i, f) in flags.iter().enumerate() {
@@ -131,9 +184,46 @@ impl Console {
             line: Default::default(),
             eof: Cell::new(false),
             termios: RefCell::new(t),
-            size: Cell::new((24, 80)),
+            size: Cell::new(if pseudo { (0, 0) } else { (24, 80) }),
             pgrp: Cell::new(0),
+            number: Cell::new(-1),
+            node: RefCell::new(None),
+            out: pseudo.then(Default::default),
+            users: Cell::new(0),
+            used: Cell::new(false),
+            hung: Cell::new(false),
         }
+    }
+    /// Key for a function such as VINTR; 0 means none.
+    fn cc(&self, i: usize) -> u8 {
+        self.termios.borrow()[17 + i]
+    }
+
+    /// Output for the master side.
+    pub fn take_output(&self, max: usize) -> Result<Vec<u8>, i32> {
+        let Some(o) = &self.out else { return Err(EIO) };
+        let mut o = o.borrow_mut();
+        if o.is_empty() {
+            return Err(if self.used.get() && self.users.get() == 0 { EIO } else { EAGAIN });
+        }
+        bump();
+        let n = max.min(o.len());
+        Ok(o.drain(..n).collect())
+    }
+    pub fn poll_master(&self) -> u32 {
+        let waiting = self.out.as_ref().is_some_and(|o| !o.borrow().is_empty());
+        POLLOUT | if waiting { POLLIN } else { 0 } | if self.used.get() && self.users.get() == 0 { POLLHUP } else { 0 }
+    }
+    pub fn poll(&self) -> u32 {
+        if self.hung.get() {
+            return POLLIN | POLLOUT | POLLHUP;
+        }
+        let out = if self.full() { 0 } else { POLLOUT };
+        out | if !self.input.borrow().is_empty() || self.eof.get() { POLLIN } else { 0 }
+    }
+    /// The master should read first.
+    pub fn full(&self) -> bool {
+        self.out.as_ref().is_some_and(|o| o.borrow().len() >= PIPE_CAP)
     }
     fn flag(&self, i: usize, bit: u32) -> bool {
         let t = self.termios.borrow();
@@ -150,13 +240,15 @@ impl Console {
         let mut sig = None;
         for &b in data {
             let b = if b == b'\r' && self.flag(0, ICRNL) { b'\n' } else { b };
-            if self.flag(3, ISIG) && (b == 3 || b == 28) {
-                sig = Some(if b == 3 { SIGINT } else { SIGQUIT });
+            let echo = self.flag(3, ECHO);
+            if self.flag(3, ISIG) && b != 0 && (b == self.cc(0) || b == self.cc(1)) {
+                sig = Some(if b == self.cc(0) { SIGINT } else { SIGQUIT });
                 self.line.borrow_mut().clear();
-                self.write(if b == 3 { b"^C" } else { b"^\\" }, 1);
+                if echo {
+                    self.write(&[b'^', b ^ 64], 1);
+                }
                 continue;
             }
-            let echo = self.flag(3, ECHO);
             if !self.flag(3, ICANON) {
                 self.input.borrow_mut().push_back(b);
                 if echo {
@@ -172,8 +264,8 @@ impl Console {
                         self.write(b"\x08 \x08", 1);
                     }
                 }
-                21 => l.clear(),
-                4 => {
+                b if b != 0 && b == self.cc(3) => l.clear(),
+                b if b != 0 && b == self.cc(4) => {
                     if l.is_empty() {
                         self.eof.set(true);
                     }
@@ -196,6 +288,9 @@ impl Console {
     pub fn read(&self, max: usize) -> Result<Vec<u8>, i32> {
         let mut i = self.input.borrow_mut();
         if i.is_empty() {
+            if self.hung.get() {
+                return Ok(Vec::new());
+            }
             if self.eof.get() {
                 if self.tty {
                     self.eof.set(false);
@@ -222,9 +317,18 @@ impl Console {
                 }
                 v.push(*b);
             }
-            host().output(self.id.get(), stream, &v);
+            self.emit(&v, stream);
         } else {
-            host().output(self.id.get(), stream, data);
+            self.emit(data, stream);
+        }
+    }
+    fn emit(&self, data: &[u8], stream: u32) {
+        match &self.out {
+            Some(o) => {
+                o.borrow_mut().extend(data);
+                bump();
+            }
+            None => host().output(self.id.get(), stream, data),
         }
     }
 }
@@ -243,7 +347,8 @@ pub enum FileKind {
     Pipe(End),
     /// FIFO opened for reading and writing.
     PipeBoth(End, End),
-    Console(Rc<Console>, u32),
+    Console(Slave, u32),
+    Master(Master),
     Null,
     Zero,
     Full,
@@ -256,7 +361,9 @@ pub enum FileKind {
     /// Generated contents (procfs).
     Bytes(Vec<u8>, InodeRef),
     PidFd(i32),
-    /// Accepted but never ready (inotify, signalfd).
+    /// signalfd with its set of signals.
+    Signals(Cell<u64>),
+    /// Accepted but never ready (inotify).
     Idle,
 }
 

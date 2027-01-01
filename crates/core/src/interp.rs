@@ -67,7 +67,7 @@ fn canon_s(v: f32) -> u64 {
 pub fn run(cpu: &mut Cpu, mm: &mut Mm, budget: i32) -> Exit {
     pool().dead_code.clear();
     if jit().enabled() {
-        jit().flush();
+        jit().tick();
         run_loop::<true>(cpu, mm, budget)
     } else {
         run_loop::<false>(cpu, mm, budget)

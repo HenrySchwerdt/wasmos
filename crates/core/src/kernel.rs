@@ -14,7 +14,7 @@ use crate::signal::Action;
 use crate::Host;
 use std::cell::{RefCell, UnsafeCell};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 // --- globals -------------------------------------------------------------------
 
@@ -172,6 +172,8 @@ pub struct Kernel {
     pub next_pid: i32,
     pub net: Net,
     pub consoles: BTreeMap<i32, Rc<Console>>,
+    /// Terminals in /dev/pts.
+    pub terminals: BTreeMap<i32, Weak<Console>>,
     pub hostname: Vec<u8>,
     pub trace: bool,
     pub syscalls: u64,
@@ -206,6 +208,7 @@ impl Kernel {
             next_pid: 1,
             net: Net::default(),
             consoles: BTreeMap::new(),
+            terminals: BTreeMap::new(),
             hostname: b"wasmos".to_vec(),
             trace: false,
             syscalls: 0,
@@ -236,7 +239,7 @@ impl Kernel {
             dir(p.as_bytes(), m);
         }
         let dev = dir(b"/dev", 0o755);
-        for (n, maj, min) in [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0), ("console", 5, 1)] {
+        for (n, maj, min) in [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0), ("console", 5, 1), ("ptmx", 5, 2)] {
             let _ = dev.link(n.as_bytes(), &Inode::new(S_IFCHR | 0o666, maj << 8 | min, Kind::Dev));
         }
         for (n, t) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
@@ -254,6 +257,40 @@ impl Kernel {
             ("/sys/devices/system/cpu/possible", "0\n"),
         ] {
             self.put_file(p.as_bytes(), s.as_bytes(), 0o644);
+        }
+    }
+
+    /// Give a terminal a name in /dev/pts.
+    pub fn add_terminal(&mut self, c: &Rc<Console>) {
+        let gone: Vec<i32> = self.terminals.iter().filter(|(_, c)| c.upgrade().is_none_or(|c| c.hung.get())).map(|(n, _)| *n).collect();
+        let dir = fs::parent_of(&self.root, b"/dev/pts/x").map(|d| d.0);
+        for n in gone {
+            self.terminals.remove(&n);
+            if let Some(d) = &dir {
+                d.unlink(n.to_string().as_bytes());
+            }
+        }
+        let n = (0..).find(|n| !self.terminals.contains_key(n)).unwrap();
+        let node = Inode::new(S_IFCHR | 0o620, 0x8800 + n as u64, Kind::Dev);
+        if let Some(d) = &dir {
+            let _ = d.link(n.to_string().as_bytes(), &node);
+        }
+        c.number.set(n);
+        *c.node.borrow_mut() = Some(node);
+        self.terminals.insert(n, Rc::downgrade(c));
+    }
+
+    /// The program that showed a terminal closed it.
+    fn hang_up(&mut self) {
+        for c in crate::file::hung_up() {
+            if let Some((d, _)) = fs::parent_of(&self.root, b"/dev/pts/x") {
+                d.unlink(c.number.get().to_string().as_bytes());
+            }
+            let leader = self.procs.iter().find(|(i, p)| p.sid == **i && p.console.as_ref().is_some_and(|x| Rc::ptr_eq(x, &c))).map(|x| *x.0);
+            if let Some(pid) = leader {
+                self.signal_proc(pid, SIGHUP, (0, 0x80, 0));
+            }
+            self.signal_group(c.pgrp.get(), SIGHUP, (0, 0x80, 0));
         }
     }
 
@@ -290,7 +327,11 @@ impl Kernel {
     /// Start a process. Returns its pid, which also names its console.
     pub fn spawn(&mut self, argv: &[Vec<u8>], env: &[Vec<u8>], cwd: &[u8], tty: Option<(u16, u16)>) -> Result<i32, i32> {
         let pid = self.new_pid();
-        let con = Rc::new(Console::new(tty.is_some()));
+        let con = Rc::new(Console::new(tty.is_some(), false));
+        if tty.is_some() {
+            self.add_terminal(&con);
+        }
+        let name = if tty.is_some() { format!("/dev/pts/{}", con.number.get()) } else { "pipe:[1]".into() };
         con.id.set(pid);
         con.pgrp.set(pid);
         if let Some(s) = tty {
@@ -298,7 +339,7 @@ impl Kernel {
         }
         let mut files = FdTable::default();
         for i in 0..3u32 {
-            let f = File::new(FileKind::Console(con.clone(), i.max(1)), O_RDWR, if tty.is_some() { b"/dev/tty" } else { b"pipe:[1]" });
+            let f = File::new(FileKind::Console(Slave::new(&con), i.max(1)), O_RDWR, name.as_bytes());
             files.set(i as usize, f, false);
         }
         let root = self.root.clone();
@@ -468,6 +509,7 @@ impl Kernel {
                 if pool().oom {
                     self.out_of_memory();
                 }
+                self.hang_up();
             }
             self.evict();
             if self.tasks.is_empty() {

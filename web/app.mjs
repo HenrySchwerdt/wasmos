@@ -1,5 +1,6 @@
 import { Terminal } from './vendor/xterm.mjs';
 import { FitAddon } from './vendor/addon-fit.mjs';
+import { connectDesktop } from './desktop.mjs';
 
 const $ = (id) => document.getElementById(id);
 const term = new Terminal({
@@ -22,7 +23,17 @@ const size = () => ({ rows: term.rows, cols: term.cols });
 send('start', { size: size(), proxy: proxy() });
 term.onData((data) => send('input', { data }));
 term.onResize(() => send('resize', size()));
-new ResizeObserver(() => fit.fit()).observe($('terminal'));
+new ResizeObserver(() => $('terminal').hidden || fit.fit()).observe($('terminal'));
+
+const desktop = connectDesktop($('desktop'), send, (text) => say(text));
+$('switch').onclick = () => {
+  const on = $('desktop').hidden;
+  $('desktop').hidden = !on;
+  $('terminal').hidden = on;
+  $('switch').textContent = on ? 'Terminal' : 'Desktop';
+  if (on) desktop.show();
+  else term.focus();
+};
 
 let note = 0;
 function say(text) {
@@ -31,6 +42,8 @@ function say(text) {
 }
 worker.onmessage = ({ data: m }) => {
   if (m.type === 'output') term.write(m.data);
+  else if (m.type === 'screen') desktop.data(m.data);
+  else if (m.type === 'screen-end') desktop.ended(m.text);
   else if (m.type === 'status') say(m.text);
   else if (m.type === 'saved') {
     $('save').disabled = false;

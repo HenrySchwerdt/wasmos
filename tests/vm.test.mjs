@@ -71,3 +71,13 @@ test('find ends in /proc and stays on one file system', async () => {
   assert.ok(all > 10 && all < 100, all);
   assert.deepEqual([below, end], ['0', 'end']);
 });
+test('pseudo terminals', async () => {
+  const vm = await createVM();
+  const r = await vm.exec(
+    `script -qec 'tty; echo; stty size; test -t 0 && echo yes; ps -o tty= -p $$' /dev/null </dev/null
+     script -qec 'exit 3' /dev/null </dev/null; echo "code $?"
+     ls /dev/pts`,
+    { timeout: 15000 },
+  );
+  assert.equal(r.stdout, '/dev/pts/0\r\n0 0\r\nyes\r\npts/0\r\ncode 3\n');
+});

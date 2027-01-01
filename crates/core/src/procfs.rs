@@ -231,7 +231,7 @@ impl Kernel {
                         None
                     }
                     "stat" => {
-                        let tty = if pr.console.as_ref().is_some_and(|c| c.tty) { 34816 } else { 0 };
+                        let tty = if pr.console.as_ref().is_some_and(|c| c.tty) { 34816 + pr.console.as_ref().map_or(0, |c| c.number.get()) } else { 0 };
                         let fg = pr.console.as_ref().map_or(-1, |c| c.pgrp.get());
                         let start = (pr.start - self.boot_ns) / 10_000_000;
                         let _ = writeln!(s, "{p} ({comm}) {st} {} {} {} {tty} {fg} 0 0 0 0 0 {j} 0 {} 0 20 0 {} 0 {start} {vsz} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0", pr.ppid, pr.pgid, pr.sid, pr.child_cpu_ns / 10_000_000, pr.threads);

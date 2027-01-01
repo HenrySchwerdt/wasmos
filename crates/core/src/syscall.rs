@@ -510,7 +510,17 @@ impl Kernel {
             }
             72 => self.pselect(t, a),
             73 => self.ppoll(t, a),
-            74 => self.new_fd(t, FileKind::Idle, a[3], b"anon_inode:[signalfd]"),
+            74 => {
+                let set = mm.r64(a[1])?;
+                if a[0] as i32 == -1 {
+                    return self.new_fd(t, FileKind::Signals(Cell::new(set)), a[3], b"anon_inode:[signalfd]");
+                }
+                let f = t.files.borrow().get(a[0] as i32)?;
+                let FileKind::Signals(s) = &f.kind else { return Err(EINVAL.into()) };
+                s.set(set);
+                bump();
+                Ok(a[0] as i64)
+            }
             78 => {
                 let p = mm.cstr(a[1])?;
                 let n = if p.is_empty() { fd(a[0])?.inode().cloned().ok_or(ENOENT)? } else { self.at(t, a[0], a[1], false)?.node()? };
@@ -805,14 +815,7 @@ impl Kernel {
             }
             137 => {
                 let set = mm.r64(a[0])?;
-                let p = self.proc(t);
-                let hit = (p.pending | t.pending) & set;
-                if hit != 0 {
-                    let bit = hit & hit.wrapping_neg();
-                    p.pending &= !bit;
-                    t.pending &= !bit;
-                    let sig = bit.trailing_zeros() + 1;
-                    let i = p.info.get(&sig).copied().unwrap_or_default();
+                if let Some((sig, i)) = self.take_signal(t, set) {
                     if a[1] != 0 {
                         let mut b = [0u8; 128];
                         for (o, v) in [(0, sig as i32), (8, i.1), (16, i.0), (24, i.2)] {
@@ -1389,9 +1392,21 @@ impl Kernel {
                 0x107 => FileKind::Full,
                 0x108 | 0x109 => FileKind::Random,
                 0x500 | 0x501 => match &self.proc(t).console {
-                    Some(c) if c.tty => FileKind::Console(c.clone(), 1),
+                    Some(c) if c.tty => FileKind::Console(Slave::new(c), 1),
                     _ => return Err(ENXIO.into()),
                 },
+                0x502 => {
+                    let c = Rc::new(Console::new(true, true));
+                    self.add_terminal(&c);
+                    FileKind::Master(Master(c))
+                }
+                0x8800..=0x88ff => {
+                    let c = self.terminals.get(&(n.rdev as i32 & 255)).and_then(|c| c.upgrade()).filter(|c| !c.hung.get()).ok_or(EIO)?;
+                    if flags & O_NOCTTY == 0 {
+                        self.control(t, &c);
+                    }
+                    FileKind::Console(Slave::new(&c), 1)
+                }
                 _ => return Err(ENXIO.into()),
             },
             Kind::Fifo(p) => {
@@ -1417,10 +1432,11 @@ impl Kernel {
     }
 
     /// Take input from a file that is not a plain file.
-    fn read_stream(&mut self, f: &FileRef, max: usize) -> Result<Vec<u8>, i32> {
+    fn read_stream(&mut self, t: &mut Task, f: &FileRef, max: usize) -> Result<Vec<u8>, i32> {
         match &f.kind {
             FileKind::Pipe(p) | FileKind::PipeBoth(p, _) => p.read(max),
             FileKind::Console(c, _) => c.read(max),
+            FileKind::Master(m) => m.0.take_output(max),
             FileKind::Null => Ok(Vec::new()),
             FileKind::Zero | FileKind::Full => Ok(vec![0; max]),
             FileKind::Random => {
@@ -1455,6 +1471,22 @@ impl Kernel {
                     e.set(e.get() + n * i.get());
                 }
                 Ok(n.to_le_bytes().to_vec())
+            }
+            FileKind::Signals(set) => {
+                let mut out = Vec::new();
+                while out.len() + 128 <= max {
+                    let Some((sig, i)) = self.take_signal(t, set.get()) else { break };
+                    let mut b = [0u8; 128];
+                    for (o, v) in [(0, sig as i32), (8, i.1), (12, i.0), (40, i.2)] {
+                        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    out.extend(b);
+                }
+                match (out.is_empty(), max < 128) {
+                    (_, true) => Err(EINVAL),
+                    (true, _) => Err(EAGAIN),
+                    _ => Ok(out),
+                }
             }
             FileKind::Idle => Err(EAGAIN),
             _ => Err(EINVAL),
@@ -1528,7 +1560,7 @@ impl Kernel {
                     mm.prepare_write(va, n)?;
                     left -= n;
                 }
-                let d = match self.read_stream(f, want) {
+                let d = match self.read_stream(t, f, want) {
                     Ok(d) => d,
                     Err(EAGAIN) if !f.nonblock() => return Err(Stop::Block),
                     Err(e) => return Err(e.into()),
@@ -1578,8 +1610,16 @@ impl Kernel {
                 }
                 return Ok(n);
             }
+            FileKind::Console(c, _) if c.hung.get() => return Err(EIO.into()),
+            FileKind::Console(c, _) if c.full() => if f.nonblock() { Err(EAGAIN) } else { return Err(Stop::Block) },
             FileKind::Console(c, s) => {
                 c.write(d, *s);
+                return Ok(d.len());
+            }
+            FileKind::Master(m) => {
+                if let Some(s) = m.0.feed(d) {
+                    self.signal_group(m.0.pgrp.get(), s, (0, 0x80, 0));
+                }
                 return Ok(d.len());
             }
             FileKind::Null | FileKind::Zero | FileKind::Random | FileKind::Bytes(..) => return Ok(d.len()),
@@ -1757,7 +1797,8 @@ impl Kernel {
             return stat_inode(i);
         }
         let (mode, rdev, ino) = match &f.kind {
-            FileKind::Console(c, _) if c.tty => (S_IFCHR | 0o620, 0x8800, 9),
+            FileKind::Console(c, _) if c.tty => return c.node.borrow().as_ref().map_or_else(Stat::default, |n| stat_inode(n)),
+            FileKind::Master(_) => (S_IFCHR | 0o666, 0x502, 11),
             FileKind::Console(c, s) => (S_IFIFO | 0o600, 0, 20 + c.id.get() as u64 * 4 + *s as u64),
             FileKind::Pipe(p) | FileKind::PipeBoth(p, _) => (S_IFIFO | 0o600, 0, Rc::as_ptr(&p.pipe) as *const u8 as u64),
             FileKind::Sock(s) => (S_IFSOCK | 0o777, 0, Rc::as_ptr(s) as u64),
@@ -1820,6 +1861,7 @@ impl Kernel {
                 let n = match &f.kind {
                     FileKind::Pipe(p) | FileKind::PipeBoth(p, _) => p.pipe.borrow().buf.len(),
                     FileKind::Console(c, _) => c.input.borrow().len(),
+                    FileKind::Master(m) => m.0.out.as_ref().map_or(0, |o| o.borrow().len()),
                     FileKind::Inode(i) => i.size.get().saturating_sub(f.pos.get()) as usize,
                     FileKind::Sock(s) => match &*s.state.borrow() {
                         SockState::Stream(Some(r), _) => r.pipe.borrow().buf.len(),
@@ -1834,11 +1876,22 @@ impl Kernel {
             }
             _ => {}
         }
-        let FileKind::Console(c, _) = &f.kind else { return Err(ENOTTY.into()) };
-        if !c.tty {
-            return Err(ENOTTY.into());
-        }
+        let (c, master) = match &f.kind {
+            FileKind::Console(c, _) if c.tty => (c.console(), false),
+            FileKind::Master(m) => (&m.0, true),
+            _ => return Err(ENOTTY.into()),
+        };
         match a[1] as u32 {
+            0x80045430 if master => mm.w32(a[2], c.number.get() as u32)?,
+            // Locks have no effect.
+            0x40045431 if master => {}
+            0x80045439 if master => mm.w32(a[2], 0)?,
+            0x5441 if master => {
+                let fl = a[2] as u32;
+                let name = format!("/dev/pts/{}", c.number.get());
+                let n = File::new(FileKind::Console(Slave::new(c), 1), fl & !O_CLOEXEC, name.as_bytes());
+                return Ok(t.files.borrow_mut().add(n, 0, fl & O_CLOEXEC != 0)? as i64);
+            }
             0x5401 => mm.write(a[2], &c.termios.borrow()[..36])?,
             0x5402..=0x5404 => {
                 let b = mm.bytes(a[2], 36)?;
@@ -1857,36 +1910,69 @@ impl Kernel {
             }
             0x5414 => {
                 let b = mm.r32(a[2])?;
-                c.size.set((b as u16, (b >> 16) as u16));
+                let new = (b as u16, (b >> 16) as u16);
+                if c.size.replace(new) != new {
+                    self.signal_group(c.pgrp.get(), SIGWINCH, (0, 0x80, 0));
+                }
             }
+            0x540e => self.control(t, c),
+            0x5422 => self.procs.get_mut(&t.pid).unwrap().console = None,
             0x5429 => {
                 let s = self.proc(t).sid;
                 mm.w32(a[2], s as u32)?;
             }
-            0x5409 | 0x540a | 0x540b | 0x540e | 0x5422 => {}
+            0x5409 | 0x540a | 0x540b => {}
             _ => return Err(ENOTTY.into()),
         }
         Ok(0)
     }
 
+    /// Take a pending signal of a set, with its details.
+    fn take_signal(&mut self, t: &mut Task, set: u64) -> Option<(u32, (i32, i32, i32))> {
+        let p = self.proc(t);
+        let hit = (p.pending | t.pending) & set;
+        if hit == 0 {
+            return None;
+        }
+        let bit = hit & hit.wrapping_neg();
+        p.pending &= !bit;
+        t.pending &= !bit;
+        let sig = bit.trailing_zeros() + 1;
+        Some((sig, p.info.get(&sig).copied().unwrap_or_default()))
+    }
+
+    /// Make a terminal the one of this session, if it has none.
+    fn control(&mut self, t: &Task, c: &Rc<Console>) {
+        let p = self.procs.get_mut(&t.pid).unwrap();
+        if p.sid == t.pid && p.console.is_none() {
+            p.console = Some(c.clone());
+            c.pgrp.set(p.pgid);
+        }
+    }
+
     // --- waiting for events ------------------------------------------------------------
 
-    fn poll_file(&self, f: &File) -> u32 {
+    fn poll_file(&self, t: &Task, f: &File) -> u32 {
         match &f.kind {
             FileKind::Pipe(p) => p.poll(),
             FileKind::PipeBoth(r, w) => (r.poll() | w.poll()) & !POLLHUP,
-            FileKind::Console(c, _) => POLLOUT | if !c.input.borrow().is_empty() || c.eof.get() { POLLIN } else { 0 },
+            FileKind::Console(c, _) => c.poll(),
+            FileKind::Master(m) => m.0.poll_master(),
             FileKind::Sock(s) => s.poll(),
             FileKind::Event(v, _) => POLLOUT | if v.get() > 0 { POLLIN } else { 0 },
             FileKind::Timer(e, _) => if e.get() != 0 && e.get() <= mono_ns() { POLLIN } else { 0 },
             FileKind::Epoll(items) => {
-                let any = items.borrow().values().any(|i| i.file.upgrade().is_some_and(|f| self.poll_file(&f) & (i.events | POLLERR | POLLHUP) != 0));
+                let any = items.borrow().values().any(|i| i.file.upgrade().is_some_and(|f| self.poll_file(t, &f) & (i.events | POLLERR | POLLHUP) != 0));
                 if any { POLLIN } else { 0 }
             }
             FileKind::PidFd(p) => match self.procs.get(p) {
                 Some(p) if p.threads > 0 => 0,
                 _ => POLLIN,
             },
+            FileKind::Signals(set) => {
+                let pending = t.pending | self.procs.get(&t.pid).map_or(0, |p| p.pending);
+                if pending & set.get() != 0 { POLLIN } else { 0 }
+            }
             FileKind::Idle => 0,
             _ => POLLIN | POLLOUT,
         }
@@ -1919,7 +2005,7 @@ impl Kernel {
                 0
             } else {
                 match t.files.borrow().get(fd) {
-                    Ok(f) => self.poll_file(&f) & (ev | if ev & 0x40 != 0 { POLLIN } else { 0 } | POLLERR | POLLHUP),
+                    Ok(f) => self.poll_file(t, &f) & (ev | if ev & 0x40 != 0 { POLLIN } else { 0 } | POLLERR | POLLHUP),
                     Err(_) => POLLNVAL,
                 }
             };
@@ -1955,7 +2041,7 @@ impl Kernel {
                 continue;
             }
             let f = t.files.borrow().get(i as i32)?;
-            let e = self.poll_file(&f);
+            let e = self.poll_file(t, &f);
             for (k, m) in [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI].into_iter().enumerate() {
                 if want[k] && e & m != 0 {
                     out[k][i / 8] |= 1 << (i % 8);
@@ -2032,7 +2118,7 @@ impl Kernel {
                 break;
             }
             let Some(f) = i.file.upgrade() else { continue };
-            let e = self.poll_file(&f) & (i.events | POLLERR | POLLHUP);
+            let e = self.poll_file(t, &f) & (i.events | POLLERR | POLLHUP);
             let (et, oneshot) = (i.events >> 31 == 1, i.events >> 30 & 1 == 1);
             if e == 0 || (oneshot && i.events & 0xffff == 0) {
                 i.last = 0;

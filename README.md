@@ -78,6 +78,12 @@ nobody else may be able to write there.
 TCP connections, so `apt`, `curl` and `git` need the Worker below; enter its
 address and token under "Network".
 
+The button "Desktop" shows X11 programs: a VNC server runs in the VM, and its
+bytes go through a program's output to `web/screen.mjs`, without any network.
+`scripts/desktop.mjs` makes the image for it by installing the packages in a VM.
+An untouched machine is exchanged for a prepared one where the desktop runs
+already (`desktop.bin`, 14 MB); otherwise the desktop is started in yours.
+
 ## Cloudflare Worker
 
 ```bash

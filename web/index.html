@@ -20,6 +20,9 @@
   button:disabled { opacity: .5; cursor: default; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   #terminal { flex: 1; min-height: 0; padding: 8px 0 0 10px; }
+  #desktop { flex: 1; min-height: 0; display: grid; place-items: center; overflow: auto; outline: none; }
+  #desktop canvas { touch-action: none; }
+  [hidden] { display: none !important; }
   dialog { background: var(--bar); color: var(--text); border: 1px solid var(--line); border-radius: 10px; max-width: 30rem; }
   dialog::backdrop { background: #0009; }
   dialog h2 { font-size: 16px; margin: 0 0 8px; }
@@ -31,6 +34,7 @@
 <header>
   <h1>Ubuntu 26.04</h1>
   <span id="status" role="status">Loading</span>
+  <button id="switch">Desktop</button>
   <button id="upload">Upload file</button>
   <button id="network">Network</button>
   <button id="save">Save</button>
@@ -38,6 +42,7 @@
   <input id="file" type="file" multiple hidden>
 </header>
 <main id="terminal"></main>
+<main id="desktop" tabindex="0" aria-label="Desktop of the machine" hidden><canvas></canvas></main>
 <dialog id="dialog">
   <form method="dialog">
     <h2>Network</h2>
