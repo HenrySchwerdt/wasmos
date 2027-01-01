@@ -24,6 +24,8 @@ use std::mem::{offset_of, size_of};
 const MAX_INSNS: usize = 300;
 const MAX_PAGES: usize = 12;
 /// Pages that loops remember, by base register.
+/// Bytes that a group of accesses covers at most.
+const GROUP: i32 = 1024;
 const MAX_SPOTS: usize = 12;
 /// Known return points that a `ret` compares with.
 const MAX_SITES: usize = 8;
@@ -66,6 +68,10 @@ pub struct Jit {
 }
 
 static mut FLAG: u32 = 0;
+/// Page boundary inside the last range that had no single translation, or 0.
+static mut MISS: u64 = 0;
+/// Entry of the region that returned to the interpreter last.
+static mut LAST: u64 = 0;
 static mut JIT: Jit = Jit {
     install: None,
     threshold: 0,
@@ -97,6 +103,16 @@ pub struct PageJit {
     entries: BTreeMap<u16, (Insn, u32)>,
     /// Regions of other pages (id, slot) that contain code of this one.
     users: Vec<(u64, u16)>,
+    /// Accesses whose group kept crossing a page boundary.
+    cuts: BTreeMap<u16, Cuts>,
+}
+
+#[derive(Default)]
+struct Cuts {
+    /// Offsets from the base register where groups end.
+    at: Vec<i32>,
+    last: i32,
+    count: u32,
 }
 
 impl Drop for PageJit {
@@ -237,6 +253,61 @@ impl Jit {
         }
     }
 
+    /// Did the last region stop at a memory access without a translation?
+    #[inline(always)]
+    pub fn take_miss(&mut self, cpu: &Cpu, mm: &mut Mm) -> bool {
+        unsafe {
+            if MISS == 0 {
+                return false;
+            }
+            let _ = self.missed(cpu, mm, MISS);
+            MISS = 0;
+        }
+        true
+    }
+
+    /// Learn where groups of accesses cross into another page. If that stays
+    /// the same, as in a stack frame, the region is made again without it.
+    #[cold]
+    #[inline(never)]
+    unsafe fn missed(&mut self, cpu: &Cpu, mm: &mut Mm, boundary: u64) -> Option<()> {
+        let page = &mut *(mm.code_page(cpu.pc).ok()? as *mut CodePage);
+        let slot = (cpu.pc as usize & (PAGE - 1)) / 2;
+        let i = page.jit.entries.get(&(slot as u16)).map_or(page.slots[slot], |e| e.0);
+        let (sz, _) = size(i.op)?;
+        let cut = i32::try_from(boundary.wrapping_sub(cpu.x[i.rs1 as usize]) as i64).ok()?;
+        if cut <= i.imm - GROUP || cut >= i.imm + GROUP || (i.imm + 1..i.imm + sz).contains(&cut) {
+            return None;
+        }
+        let c = page.jit.cuts.entry(slot as u16).or_default();
+        if c.last == cut {
+            c.count += 1;
+        } else if c.count == 0 {
+            (c.last, c.count) = (cut, 1);
+        } else {
+            c.count -= 1;
+        }
+        if c.count < 16 {
+            return None;
+        }
+        c.count = 0;
+        if !c.at.contains(&cut) {
+            if c.at.len() == 4 {
+                return None;
+            }
+            c.at.push(cut);
+        }
+        let page = &mut *(mm.code_page(LAST).ok()? as *mut CodePage);
+        let slot = (LAST as usize & (PAGE - 1)) / 2;
+        if page.slots[slot].op == Op::Jit {
+            let (insn, f) = page.jit.entries.remove(&(slot as u16))?;
+            page.slots[slot] = insn;
+            self.free.push(f);
+            self.heat[(&page.slots[slot] as *const Insn as usize >> 3) & (HEAT - 1)] = self.threshold - 1;
+        }
+        None
+    }
+
     /// What was at the slot of a region before it was compiled.
     ///
     /// # Safety
@@ -282,6 +353,7 @@ fn trapped(t: Trap) {
 /// Only for compiled code, which passes valid pointers.
 pub unsafe extern "C" fn rt_fill(mm: *mut Mm, va: u64, last: u64, write: u32) -> usize {
     if (va ^ last) >> 12 != 0 {
+        MISS = last & !(PAGE as u64 - 1);
         return 0;
     }
     let r = if write != 0 {
@@ -1262,6 +1334,7 @@ impl Compiler<'_> {
                 exits.extend([(set, false), (set, true)]);
             }
         }
+        let entry = self.blocks[0].at * 2;
         for (set, chain) in &exits {
             self.c.op(&[w::BLOCK, w::VOID]);
             self.labels.push(Label::Exit(*set, *chain));
@@ -1285,6 +1358,8 @@ impl Compiler<'_> {
                     self.c.n(w::CALL, F_CHAIN).op(&[w::RETURN]);
                 }
             } else {
+                let last = core::ptr::addr_of!(LAST) as usize as i32;
+                self.c.i32(last).get(PVA).i64(entry).op(&[w::I64_ADD]).mem(w::I64_STORE, 0);
                 self.c.get(PVA).get(OFF).op(&[w::I64_ADD]).mem(w::I64_STORE, offset_of!(Cpu, pc));
                 self.c.get(BUDGET).op(&[w::RETURN]);
             }
@@ -1470,27 +1545,40 @@ impl Compiler<'_> {
         }]);
     }
 
+    fn cuts(&mut self, s: i64) -> Vec<i32> {
+        let d = s.div_euclid(SLOTS as i64);
+        let n = s.rem_euclid(SLOTS as i64) as u16;
+        // SAFETY: as in `insn`
+        self.page(d).and_then(|p| unsafe { (*p).jit.cuts.get(&n) }).map_or(Vec::new(), |c| c.at.clone())
+    }
+
     /// Find accesses that share a base register and a page.
     fn groups(&mut self, insns: &[(i64, Insn)]) -> (Vec<Group>, Vec<Option<usize>>) {
         let mut groups: Vec<Group> = Vec::new();
         let mut member = vec![None; insns.len()];
-        let mut open = [None::<usize>; 32];
-        for (n, (_, i)) in insns.iter().enumerate() {
+        let mut open: [Vec<usize>; 32] = Default::default();
+        let mut cuts: [Vec<i32>; 32] = Default::default();
+        for (n, (s, i)) in insns.iter().enumerate() {
             if raw(i.op) && !matches!(i.op, Op::Csr | Op::VSet | Op::VArith) {
-                open = [None; 32];
+                open = Default::default();
             }
             if let Some((sz, write)) = size(i.op) {
                 let base = i.rs1 as usize;
                 if base != 0 {
-                    let g = open[base].filter(|g| {
-                        let g = &groups[*g];
-                        g.end.max(i.imm + sz) - g.min.min(i.imm) <= 1024
-                    });
-                    let g = g.unwrap_or_else(|| {
+                    for c in self.cuts(*s) {
+                        if !cuts[base].contains(&c) {
+                            cuts[base].push(c);
+                        }
+                    }
+                    let fits = |g: &usize| {
+                        let (min, end) = (groups[*g].min.min(i.imm), groups[*g].end.max(i.imm + sz));
+                        end - min <= GROUP && !cuts[base].iter().any(|c| min < *c && *c < end)
+                    };
+                    let g = open[base].iter().copied().rfind(fits).unwrap_or_else(|| {
                         groups.push(Group { min: i.imm, end: i.imm + sz, write, first: n, last: n, local: 0 });
+                        open[base].push(groups.len() - 1);
                         groups.len() - 1
                     });
-                    open[base] = Some(g);
                     let e = &mut groups[g];
                     e.min = e.min.min(i.imm);
                     e.end = e.end.max(i.imm + sz);
@@ -1502,7 +1590,8 @@ impl Compiler<'_> {
             let d = effects(i).1 as u32;
             for (r, o) in open.iter_mut().enumerate() {
                 if d >> r & 1 == 1 {
-                    *o = None;
+                    o.clear();
+                    cuts[r].clear();
                 }
             }
         }

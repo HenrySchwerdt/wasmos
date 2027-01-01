@@ -249,6 +249,7 @@ fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exi
                         return Exit::Budget;
                     }
                     let from = pc!();
+                    let missed = jit().take_miss(cpu, mm);
                     goto_pc!(cpu.pc);
                     if cpu.pc == from && (*ip).op == Op::Jit && Jit::original(base, (ip as usize - base as usize) / 8).is_memory() {
                         // It could not do its first memory access. Run that
@@ -257,7 +258,7 @@ fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exi
                         cross[0] = Jit::original(base, n);
                         base = cross.as_ptr().wrapping_sub(n);
                         ip = cross.as_ptr();
-                    } else {
+                    } else if !missed {
                         jit().touch(mm, pva, base, ip);
                     }
                 }
