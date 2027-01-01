@@ -1,0 +1,11 @@
+[package]
+name = "wasmos-wasm"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "wasmos"
+crate-type = ["cdylib"]
+
+[dependencies]
+wasmos-core = { path = "../core" }

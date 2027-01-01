@@ -1,0 +1,138 @@
+//! Physical memory: a pool of reference-counted 4 KiB frames.
+//!
+//! The whole VM is single threaded, so the pool is one global. Each frame can
+//! carry a table of decoded instructions. Since it hangs off the *physical*
+//! frame, all processes that map the same library share the decoded code.
+
+use crate::insn::CodePage;
+
+pub const PAGE: usize = 4096;
+const CHUNK: usize = 256;
+
+pub type FrameId = u32;
+/// Frame 0 is the shared, always-zero frame.
+pub const ZERO: FrameId = 0;
+
+pub struct Meta {
+    pub rc: u32,
+    pub code: Option<Box<CodePage>>,
+}
+
+pub struct Pool {
+    chunks: Vec<*mut u8>,
+    meta: Vec<Meta>,
+    free: Vec<FrameId>,
+    /// Dropped code tables. The interpreter may still run from one, so they
+    /// are only freed when it is entered again.
+    pub dead_code: Vec<Box<CodePage>>,
+}
+
+static mut POOL: Pool = Pool { chunks: Vec::new(), meta: Vec::new(), free: Vec::new(), dead_code: Vec::new() };
+
+#[inline(always)]
+pub fn pool() -> &'static mut Pool {
+    // SAFETY: the VM never runs on more than one thread.
+    unsafe { &mut *core::ptr::addr_of_mut!(POOL) }
+}
+
+impl Pool {
+    fn grow(&mut self) {
+        let layout = std::alloc::Layout::from_size_align(CHUNK * PAGE, PAGE).unwrap();
+        let p = unsafe { std::alloc::alloc_zeroed(layout) };
+        if p.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let first = (self.chunks.len() * CHUNK) as u32;
+        self.chunks.push(p);
+        for i in 0..CHUNK as u32 {
+            self.meta.push(Meta { rc: 0, code: None });
+            let id = first + CHUNK as u32 - 1 - i;
+            if id != ZERO {
+                self.free.push(id);
+            }
+        }
+        if first == 0 {
+            self.meta[0].rc = 1;
+        }
+    }
+
+    /// New frame with undefined contents and a reference count of one.
+    pub fn alloc_raw(&mut self) -> FrameId {
+        if self.free.is_empty() {
+            self.grow();
+        }
+        let id = self.free.pop().unwrap();
+        self.meta[id as usize].rc = 1;
+        id
+    }
+
+    pub fn alloc_zeroed(&mut self) -> FrameId {
+        let id = self.alloc_raw();
+        unsafe { core::ptr::write_bytes(self.ptr(id), 0, PAGE) };
+        id
+    }
+
+    pub fn alloc_copy(&mut self, from: FrameId) -> FrameId {
+        let id = self.alloc_raw();
+        unsafe { core::ptr::copy_nonoverlapping(self.ptr(from), self.ptr(id), PAGE) };
+        id
+    }
+
+    #[inline(always)]
+    pub fn ptr(&self, id: FrameId) -> *mut u8 {
+        unsafe { self.chunks.get_unchecked(id as usize / CHUNK).add((id as usize % CHUNK) * PAGE) }
+    }
+
+    pub fn slice(&self, id: FrameId) -> &'static mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr(id), PAGE) }
+    }
+
+    #[inline]
+    pub fn meta(&mut self, id: FrameId) -> &mut Meta {
+        &mut self.meta[id as usize]
+    }
+
+    #[inline]
+    pub fn inc(&mut self, id: FrameId) {
+        self.meta[id as usize].rc += 1;
+    }
+
+    #[inline]
+    pub fn dec(&mut self, id: FrameId) {
+        if id == ZERO {
+            self.meta[0].rc = self.meta[0].rc.saturating_sub(1).max(1);
+            return;
+        }
+        let m = &mut self.meta[id as usize];
+        debug_assert!(m.rc > 0);
+        m.rc -= 1;
+        if m.rc == 0 {
+            m.code = None;
+            self.free.push(id);
+        }
+    }
+
+    /// Forget the decoded code of a frame. Returns true if there was any.
+    pub fn drop_code(&mut self, id: FrameId) -> bool {
+        match self.meta[id as usize].code.take() {
+            Some(c) => {
+                self.dead_code.push(c);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn init(&mut self) {
+        if self.chunks.is_empty() {
+            self.grow();
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.meta.len() - self.free.len()
+    }
+    pub fn total(&self) -> usize {
+        self.meta.len()
+    }
+}

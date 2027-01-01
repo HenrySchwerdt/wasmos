@@ -1,0 +1,199 @@
+//! WebAssembly interface. The JavaScript side is host/vm.mjs.
+
+use std::cell::RefCell;
+use wasmos_core::fs::image;
+use wasmos_core::kernel::{Kernel, Status};
+use wasmos_core::Host;
+
+#[link(wasm_import_module = "host")]
+extern "C" {
+    fn real_ms() -> f64;
+    fn mono_ms() -> f64;
+    fn random(ptr: *mut u8, len: usize);
+    fn output(id: i32, stream: u32, ptr: *const u8, len: usize);
+    fn exited(id: i32, code: i32);
+    fn chunk(id: u32);
+    fn net_connect(id: u32, ptr: *const u8, len: usize, port: u32);
+    fn net_send(id: u32, ptr: *const u8, len: usize);
+    fn net_close(id: u32, close: u32);
+}
+
+struct Js;
+impl Host for Js {
+    fn real_ns(&mut self) -> u64 {
+        unsafe { (real_ms() * 1e6) as u64 }
+    }
+    fn mono_ns(&mut self) -> u64 {
+        unsafe { (mono_ms() * 1e6) as u64 }
+    }
+    fn random(&mut self, buf: &mut [u8]) {
+        unsafe { random(buf.as_mut_ptr(), buf.len()) }
+    }
+    fn output(&mut self, id: i32, stream: u32, d: &[u8]) {
+        unsafe { output(id, stream, d.as_ptr(), d.len()) }
+    }
+    fn exited(&mut self, id: i32, code: i32) {
+        unsafe { exited(id, code) }
+    }
+    fn chunk(&mut self, id: u32) {
+        unsafe { chunk(id) }
+    }
+    fn net_connect(&mut self, id: u32, host: &str, port: u16) {
+        unsafe { net_connect(id, host.as_ptr(), host.len(), port as u32) }
+    }
+    fn net_send(&mut self, id: u32, d: &[u8]) {
+        unsafe { net_send(id, d.as_ptr(), d.len()) }
+    }
+    fn net_close(&mut self, id: u32, close: bool) {
+        unsafe { net_close(id, close as u32) }
+    }
+}
+
+thread_local! {
+    static KERNEL: RefCell<Option<Kernel>> = const { RefCell::new(None) };
+    static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
+    KERNEL.with(|k| f(k.borrow_mut().as_mut().expect("boot first")))
+}
+/// A buffer that the host allocated with `alloc`; freed after the call.
+fn take(ptr: *mut u8, len: usize) -> Vec<u8> {
+    unsafe { Vec::from_raw_parts(ptr, len, len) }
+}
+
+#[no_mangle]
+pub extern "C" fn alloc(len: usize) -> *mut u8 {
+    let mut v = Vec::<u8>::with_capacity(len);
+    let p = v.as_mut_ptr();
+    // Capacity may be larger than asked for zero-length buffers only.
+    std::mem::forget(v);
+    p
+}
+
+#[no_mangle]
+pub extern "C" fn boot(ptr: *mut u8, len: usize, memory_limit: u32) -> i32 {
+    let d = take(ptr, len);
+    match Kernel::new(Box::new(Js), &d) {
+        Some(mut k) => {
+            k.frame_limit = memory_limit as usize / 4096;
+            KERNEL.with(|c| *c.borrow_mut() = Some(k));
+            0
+        }
+        None => -1,
+    }
+}
+
+/// Arguments: counts of args and env, then cwd, args, env as length + bytes.
+#[no_mangle]
+pub extern "C" fn spawn(ptr: *mut u8, len: usize, rows: u32, cols: u32) -> i32 {
+    let d = take(ptr, len);
+    let mut at = 0;
+    let mut u32_ = || {
+        let v = u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        v
+    };
+    let (argc, envc) = (u32_(), u32_());
+    let mut s = Vec::new();
+    for _ in 0..1 + argc + envc {
+        let n = u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+        s.push(d[at + 4..at + 4 + n].to_vec());
+        at += 4 + n;
+    }
+    let tty = (rows > 0).then_some((rows as u16, cols as u16));
+    with(|k| k.spawn(&s[1..1 + argc], &s[1 + argc..], &s[0], tty)).unwrap_or_else(|e| -e)
+}
+
+/// Run a slice. -1: call again, -2: no process left, -3: waiting for an event,
+/// otherwise waiting for an event or this many milliseconds.
+#[no_mangle]
+pub extern "C" fn run(ms: f64, turns: u32) -> f64 {
+    with(|k| match k.run((ms * 1e6) as u64, turns) {
+        Status::Running => -1.0,
+        Status::Empty => -2.0,
+        Status::Idle(None) => -3.0,
+        Status::Idle(Some(t)) => (t as f64 / 1e6 - unsafe { mono_ms() }).max(0.0),
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn input(id: i32, ptr: *mut u8, len: usize, eof: u32) {
+    let d = take(ptr, len);
+    with(|k| k.console_input(id, &d, eof != 0))
+}
+#[no_mangle]
+pub extern "C" fn resize(id: i32, rows: u32, cols: u32) {
+    with(|k| k.console_resize(id, rows as u16, cols as u16))
+}
+/// Signal a whole session that `spawn` started.
+#[no_mangle]
+pub extern "C" fn kill(id: i32, sig: u32) {
+    with(|k| {
+        let pids: Vec<i32> = k.procs.iter().filter(|(_, p)| p.sid == id).map(|(i, _)| *i).collect();
+        for p in pids {
+            k.signal_proc(p, sig, (0, 0, 0));
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn chunk_ready(id: u32, ptr: *mut u8, len: usize) {
+    let d = take(ptr, len);
+    image().supply(id, &d)
+}
+#[no_mangle]
+pub extern "C" fn net_connected(id: u32, ok: u32) {
+    with(|k| k.net_connected(id, ok != 0))
+}
+/// Returns how many bytes the guest has not read yet.
+#[no_mangle]
+pub extern "C" fn net_data(id: u32, ptr: *mut u8, len: usize) -> usize {
+    let d = take(ptr, len);
+    with(|k| k.net_data(id, &d))
+}
+#[no_mangle]
+pub extern "C" fn net_eof(id: u32) {
+    with(|k| k.net_eof(id))
+}
+
+/// Write a file: path and contents follow each other in the buffer.
+#[no_mangle]
+pub extern "C" fn put_file(ptr: *mut u8, len: usize, path_len: usize, mode: u32) -> i32 {
+    let d = take(ptr, len);
+    with(|k| k.put_file(&d[..path_len], &d[path_len..], mode)) as i32
+}
+/// Read a file. Returns its size (data at `out_ptr`), or -errno; -11 means
+/// that a chunk of the image was requested and the call must be repeated.
+#[no_mangle]
+pub extern "C" fn get_file(ptr: *mut u8, len: usize) -> i32 {
+    let p = take(ptr, len);
+    with(|k| match k.get_file(&p) {
+        Ok(v) => OUT.with(|o| {
+            *o.borrow_mut() = v;
+            o.borrow().len() as i32
+        }),
+        Err(e) => -e,
+    })
+}
+#[no_mangle]
+pub extern "C" fn out_ptr() -> *const u8 {
+    OUT.with(|o| o.borrow().as_ptr())
+}
+
+/// 0: system calls, 1: frames in use, 2: processes, 3: image chunks loaded
+#[no_mangle]
+pub extern "C" fn stat(what: u32) -> f64 {
+    with(|k| match what {
+        0 => k.syscalls as f64,
+        1 => wasmos_core::frames::pool().used() as f64,
+        2 => k.procs.len() as f64,
+        _ => image().loaded as f64,
+    })
+}
+/// Free cached image pages, for instance before a snapshot.
+#[no_mangle]
+pub extern "C" fn evict() -> usize {
+    image().evict()
+}
+

@@ -1,0 +1,13 @@
+[package]
+name = "wasmos-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "wasmos"
+path = "src/main.rs"
+
+[dependencies]
+wasmos-core = { path = "../core" }
+flate2 = "1"
+tar = "0.4"
