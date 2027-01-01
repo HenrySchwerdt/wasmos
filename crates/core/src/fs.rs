@@ -26,6 +26,13 @@ pub struct Image {
     pub chunk_pages: u32,
     requested: HashSet<u32>,
     pub loaded: u32,
+    /// Pages that somebody used.
+    touched: Vec<bool>,
+    /// The chunk that arrived last.
+    recent: u32,
+    /// Pages that are part of a template: copies of a VM share them, so
+    /// freeing them before a snapshot saves nothing.
+    pinned: HashSet<u32>,
 }
 static mut IMAGE: Option<Image> = None;
 
@@ -37,6 +44,9 @@ pub fn image() -> &'static mut Image {
             chunk_pages: 64,
             requested: HashSet::new(),
             loaded: 0,
+            touched: Vec::new(),
+            recent: u32::MAX,
+            pinned: HashSet::new(),
         })
     }
 }
@@ -44,7 +54,14 @@ pub fn image() -> &'static mut Image {
 impl Image {
     fn page(&mut self, p: u32) -> Result<FrameId, PageErr> {
         let f = self.frames[p as usize];
-        if f == 0 { Err(PageErr::Chunk(p / self.chunk_pages)) } else { Ok(f) }
+        if f == 0 {
+            return Err(PageErr::Chunk(p / self.chunk_pages));
+        }
+        if self.touched.len() != self.frames.len() {
+            self.touched.resize(self.frames.len(), false);
+        }
+        self.touched[p as usize] = true;
+        Ok(f)
     }
 
     pub fn request(&mut self, chunk: u32) {
@@ -67,17 +84,45 @@ impl Image {
                 }
             }
         }
+        self.recent = chunk;
         self.requested.remove(&chunk);
         self.loaded += 1;
         bump();
     }
 
-    /// Free cached pages that no process maps. They can be loaded again.
+    /// Free cached pages that no process maps, except those that came last:
+    /// somebody is waiting for them. They can be loaded again.
     pub fn evict(&mut self) -> usize {
+        self.evict_except(false)
+    }
+
+    /// Free pages that came along with others but were never used.
+    pub fn evict_untouched(&mut self) {
+        for (i, f) in self.frames.iter_mut().enumerate() {
+            if *f != 0 && !self.touched.get(i).is_some_and(|t| *t) {
+                pool().dec(*f);
+                *f = 0;
+            }
+        }
+    }
+
+    pub fn pin(&mut self) {
+        self.pinned = (0..self.frames.len() as u32).filter(|i| self.frames[*i as usize] != 0).collect();
+    }
+
+    /// Before a snapshot of a VM that is not in the middle of loading.
+    pub fn evict_unpinned(&mut self) {
+        self.recent = u32::MAX;
+        self.evict_except(true);
+    }
+
+    fn evict_except(&mut self, pinned: bool) -> usize {
         let p = pool();
         let mut n = 0;
-        for f in self.frames.iter_mut() {
-            if *f != 0 && p.meta(*f).rc == 1 {
+        let keep = (self.recent as usize).saturating_mul(self.chunk_pages as usize);
+        let keep = keep..keep.saturating_add(self.chunk_pages as usize);
+        for (i, f) in self.frames.iter_mut().enumerate() {
+            if *f != 0 && !keep.contains(&i) && !(pinned && self.pinned.contains(&(i as u32))) && p.meta(*f).rc == 1 {
                 p.dec(*f);
                 *f = 0;
                 n += 1;

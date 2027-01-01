@@ -25,9 +25,15 @@ pub struct Pool {
     /// Dropped code tables. The interpreter may still run from one, so they
     /// are only freed when it is entered again.
     pub dead_code: Vec<Box<CodePage>>,
+    /// Memory that is not in frames, in units of frames.
+    pub extra: usize,
+    /// Frames that the VM may use in total.
+    pub limit: usize,
+    /// An allocation failed since the kernel looked last.
+    pub oom: bool,
 }
 
-static mut POOL: Pool = Pool { chunks: Vec::new(), meta: Vec::new(), free: Vec::new(), dead_code: Vec::new() };
+static mut POOL: Pool = Pool { chunks: Vec::new(), meta: Vec::new(), free: Vec::new(), dead_code: Vec::new(), extra: 0, limit: usize::MAX, oom: false };
 
 #[inline(always)]
 pub fn pool() -> &'static mut Pool {
@@ -127,6 +133,41 @@ impl Pool {
         if self.chunks.is_empty() {
             self.grow();
         }
+    }
+
+    /// Free decoded code; it is made again when it runs. No pointers to it may
+    /// be left in code TLBs.
+    /// `pinned` keeps the code that was there at the last `pin_code`.
+    pub fn drop_all_code(&mut self, pinned: bool) {
+        for m in &mut self.meta {
+            if m.code.as_ref().is_some_and(|c| !(pinned && c.pinned)) {
+                if let (true, Some(c)) = (pinned, &mut m.code) {
+                    // Zeros take no space in a snapshot.
+                    c.slots.fill(crate::insn::UNDECODED);
+                }
+                m.code = None;
+            }
+        }
+        self.dead_code.clear();
+    }
+
+    pub fn pin_code(&mut self) {
+        for c in self.meta.iter_mut().filter_map(|m| m.code.as_mut()) {
+            c.pinned = true;
+        }
+    }
+
+    /// Clear free frames so that a snapshot can leave them out.
+    pub fn scrub(&mut self) {
+        for id in &self.free {
+            self.slice(*id).fill(0);
+        }
+    }
+
+    /// Is there no memory left for the guest?
+    #[inline]
+    pub fn full(&self) -> bool {
+        self.used() + self.extra >= self.limit
     }
 
     pub fn used(&self) -> usize {

@@ -28,6 +28,8 @@ pub enum Trap {
     Bus(u64),
     /// The base image chunk is not loaded yet. Retry after it arrives.
     Chunk(u32),
+    /// The VM is at its memory limit. Retry after the kernel made room.
+    Oom,
     /// Illegal instruction.
     Ill,
 }
@@ -98,6 +100,7 @@ pub struct Mm {
 
 impl Mm {
     pub fn new() -> Mm {
+        pool().extra += size_of::<Mm>() / PAGE;
         Mm {
             tlb_r: [EMPTY; TLB_SIZE],
             tlb_w: [EMPTY; TLB_SIZE],
@@ -149,6 +152,12 @@ impl Mm {
     pub fn vma_at(&self, va: u64) -> Option<(u64, &Vma)> {
         let (s, v) = self.vmas.range(..=va).next_back()?;
         (va < v.end).then_some((*s, v))
+    }
+
+    /// Frames that only this address space uses.
+    pub fn own_pages(&self) -> usize {
+        let p = pool();
+        self.pt.values().filter(|e| p.meta(e.frame).rc == 1).count()
     }
 
     pub fn rss_pages(&self) -> usize {
@@ -322,6 +331,10 @@ impl Mm {
                 return Ok(pte.frame);
             }
             if !shared {
+                if p.full() {
+                    p.oom = true;
+                    return Err(Trap::Oom);
+                }
                 let n = if pte.frame == ZERO { p.alloc_zeroed() } else { p.alloc_copy(pte.frame) };
                 p.dec(pte.frame);
                 self.pt.insert(vpn, Pte { frame: n, w: true, r: true });
@@ -333,6 +346,10 @@ impl Mm {
             self.pt.remove(&vpn);
             p.dec(pte.frame);
             self.stale = true;
+        }
+        if (write || shared) && p.full() {
+            p.oom = true;
+            return Err(Trap::Oom);
         }
         let pte = match &file {
             Some((ino, off)) => {
@@ -502,14 +519,15 @@ impl Mm {
         let raw = p.ptr(f) as *const u8;
         let m = p.meta(f);
         if m.code.is_none() {
-            let mut c = Box::new(CodePage { slots: [UNDECODED; SLOTS + 2], raw, jit: Default::default() });
+            let mut c = Box::new(CodePage { slots: [UNDECODED; SLOTS + 2], raw, jit: Default::default(), pinned: false });
             c.slots[SLOTS] = PAGE_END;
             c.slots[SLOTS + 1] = PAGE_END;
             m.code = Some(c);
+            p.extra += size_of::<CodePage>() / PAGE;
             // Later writes must take the slow path to drop the decoded code.
             self.tlb_w.fill(EMPTY);
         }
-        let base = m.code.as_ref().unwrap().slots.as_ptr();
+        let base = p.meta(f).code.as_ref().unwrap().slots.as_ptr();
         let tag = va & !PM;
         self.ctlb[((va >> 12) & CTLB_MASK) as usize] = CTlbEntry { tag, base };
         Ok(base)
@@ -562,6 +580,7 @@ pub unsafe fn decode_slot(base: *const Insn, i: usize) {
 impl Drop for Mm {
     fn drop(&mut self) {
         let p = pool();
+        p.extra -= size_of::<Mm>() / PAGE;
         for (_, pte) in self.pt.drain() {
             p.dec(pte.frame);
         }

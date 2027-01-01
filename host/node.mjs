@@ -2,9 +2,12 @@
 // Node front end: `node host/node.mjs [--tty] [--put guest=host] PROGRAM [ARG...]`
 import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { Worker } from 'node:worker_threads';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { Hypervisor } from './hypervisor.mjs';
 import { VM } from './vm.mjs';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -53,6 +56,19 @@ export function nodeOptions({ image = path.join(root, 'image'), wasm = path.join
   };
 }
 export const createVM = (options = {}) => VM.create({ ...nodeOptions(options), ...options });
+
+/** Many VMs on several threads. Options: threads, and see `Hypervisor.create`. */
+export function createHypervisor({ threads = availableParallelism(), image, wasm, jit, ...options } = {}) {
+  const ports = Array.from({ length: threads }, () => {
+    const w = new Worker(new URL('./node-thread.mjs', import.meta.url));
+    // Same shape as a browser Worker.
+    const port = { postMessage: (m, t) => w.postMessage(m, t), terminate: () => w.terminate() };
+    w.on('message', (data) => port.onmessage({ data }));
+    w.on('error', (error) => port.onerror({ error }));
+    return port;
+  });
+  return Hypervisor.create({ ...options, ports, data: { image, wasm, jit } });
+}
 
 async function main() {
   const args = process.argv.slice(2);

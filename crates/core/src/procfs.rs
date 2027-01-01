@@ -14,6 +14,8 @@ pub enum ProcNode {
     SelfLink,
     Pid(i32),
     TaskDir(i32),
+    /// Process and thread. Files show the process.
+    Thread(i32, i32),
     FdDir(i32),
     Fd(i32, i32),
     Exe(i32),
@@ -51,6 +53,7 @@ impl ProcNode {
             Root => "proc".into(),
             Pid(p) => format!("proc/{p}"),
             TaskDir(p) => format!("proc/{p}/task"),
+            Thread(p, t) => format!("proc/{p}/task/{t}"),
             FdDir(p) => format!("proc/{p}/fd"),
             Sys("") => "proc/sys".into(),
             Sys(d) => format!("proc/sys/{d}"),
@@ -59,7 +62,7 @@ impl ProcNode {
     }
     fn inode(self) -> InodeRef {
         let mode = match self {
-            Root | Pid(_) | TaskDir(_) | FdDir(_) | Sys(_) => S_IFDIR | 0o555,
+            Root | Pid(_) | TaskDir(_) | Thread(..) | FdDir(_) | Sys(_) => S_IFDIR | 0o555,
             SelfLink | Fd(..) | Exe(_) | Cwd(_) | RootLink(_) => S_IFLNK | 0o777,
             File(..) => S_IFREG | 0o644,
         };
@@ -85,11 +88,11 @@ impl Kernel {
                 if t != p && self.tasks.get(&t).is_none_or(|x| x.pid != p) {
                     return None;
                 }
-                Pid(p)
+                Thread(p, t)
             }
-            Pid(p) => match s {
+            Pid(p) if s == "task" => TaskDir(p),
+            Pid(p) | Thread(p, _) => match s {
                 "fd" => FdDir(p),
-                "task" => TaskDir(p),
                 "exe" => Exe(p),
                 "cwd" => Cwd(p),
                 "root" => RootLink(p),
@@ -105,7 +108,10 @@ impl Kernel {
     pub fn proc_list(&self, t: &Task, n: ProcNode) -> Vec<Vec<u8>> {
         let v: Vec<String> = match n {
             Root => ROOT.iter().map(|s| s.to_string()).chain(["self".into(), "sys".into()]).chain(self.procs.keys().map(|p| p.to_string())).collect(),
-            Pid(_) => PID.iter().chain(&["fd", "task", "exe", "cwd", "root"]).map(|s| s.to_string()).collect(),
+            Pid(_) | Thread(..) => {
+                let task = matches!(n, Pid(_)).then_some(&"task");
+                PID.iter().chain(&["fd", "exe", "cwd", "root"]).chain(task).map(|s| s.to_string()).collect()
+            }
             TaskDir(p) => self.tasks.values().filter(|x| x.pid == p).map(|x| x.tid).chain((t.pid == p).then_some(t.tid)).map(|x| x.to_string()).collect(),
             FdDir(p) => match self.proc_files(t, p) {
                 Some(f) => f.borrow().fds.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i.to_string()).collect(),
@@ -160,8 +166,8 @@ impl Kernel {
                 None
             }
             ("meminfo", _) => {
-                let used = pool().used() * PAGE / 1024;
-                let total = 2048 * 1024usize;
+                let used = (pool().used() + pool().extra) * (PAGE / 1024);
+                let total = pool().limit.min(1 << 20) * (PAGE / 1024);
                 let free = total.saturating_sub(used);
                 let _ = write!(s, "MemTotal:       {total} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:        0 kB\nCached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n");
                 None

@@ -29,6 +29,8 @@ pub struct CodePage {
     /// One slot per halfword, then `PageEnd` sentinels.
     pub slots: [Insn; SLOTS + 2],
     /// Host address of the frame that holds the raw code.
+    /// Part of a template, see `Pool::pin_code`.
+    pub pinned: bool,
     pub raw: *const u8,
     pub jit: crate::jit::PageJit,
 }

@@ -63,6 +63,7 @@ impl From<Trap> for Stop {
                 image().request(c);
                 Stop::Block
             }
+            Trap::Oom => Stop::Block,
             _ => Stop::Err(EFAULT),
         }
     }
@@ -175,8 +176,10 @@ pub struct Kernel {
     pub trace: bool,
     pub syscalls: u64,
     pub boot_ns: u64,
-    /// Evict cached image pages above this number of frames.
-    pub frame_limit: usize,
+    pub oom_kills: u32,
+    /// Task whose fork waited until caches were dropped.
+    pub fork_retry: i32,
+    pub fork_waits: bool,
     last_evict: u64,
     last_tid: i32,
 }
@@ -207,7 +210,9 @@ impl Kernel {
             trace: false,
             syscalls: 0,
             boot_ns: mono_ns(),
-            frame_limit: usize::MAX,
+            oom_kills: 0,
+            fork_retry: 0,
+            fork_waits: false,
             last_evict: 0,
             last_tid: 0,
         };
@@ -460,6 +465,9 @@ impl Kernel {
                 } else {
                     self.tasks.insert(id, t);
                 }
+                if pool().oom {
+                    self.out_of_memory();
+                }
             }
             self.evict();
             if self.tasks.is_empty() {
@@ -478,8 +486,45 @@ impl Kernel {
         }
     }
 
+    /// Free everything that can be made or loaded again. Before a snapshot,
+    /// what came from the template stays.
+    pub fn reclaim(&mut self, snapshot: bool) {
+        if snapshot {
+            image().evict_unpinned();
+        } else {
+            image().evict();
+        }
+        for t in self.tasks.values() {
+            t.mm.get().flush_tlb();
+        }
+        pool().drop_all_code(snapshot);
+    }
+
+    /// Make room after an allocation failed: drop caches, then kill the
+    /// process that uses the most memory.
+    fn out_of_memory(&mut self) {
+        let p = pool();
+        p.oom = false;
+        let fork = core::mem::take(&mut self.fork_waits);
+        bump();
+        self.reclaim(false);
+        // A little room, so that a process near the limit gets on.
+        // A fork can fail, so nobody has to die for it.
+        if p.used() + p.extra + p.limit / 64 < p.limit || fork {
+            return;
+        }
+        let dying = |p: &Proc| p.exit.is_none() && p.pending >> (SIGKILL - 1) & 1 == 1;
+        if self.procs.values().any(dying) {
+            return;
+        }
+        if let Some(pid) = self.tasks.values().max_by_key(|t| t.mm.get().own_pages()).map(|t| t.pid) {
+            self.oom_kills += 1;
+            self.signal_proc(pid, SIGKILL, (0, 0x80, 0));
+        }
+    }
+
     fn evict(&mut self) {
-        if pool().used() > self.frame_limit {
+        if pool().full() {
             let now = mono_ns();
             if now - self.last_evict > 100_000_000 {
                 self.last_evict = now;
@@ -585,6 +630,11 @@ impl Kernel {
                 Exit::Ebreak => self.fault_signal(t, SIGTRAP, t.cpu.pc),
                 Exit::Trap(Trap::Chunk(c)) => {
                     image().request(c);
+                    t.state = State::Blocked(g);
+                    self.charge(t, start);
+                    return progress;
+                }
+                Exit::Trap(Trap::Oom) => {
                     t.state = State::Blocked(g);
                     self.charge(t, start);
                     return progress;

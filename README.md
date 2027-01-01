@@ -3,7 +3,7 @@
 Ubuntu 26.04 Server userland in WebAssembly, written in Rust. Runs unmodified
 Ubuntu packages (`riscv64`) in Node, in the browser and on Cloudflare Workers.
 
-There is no hypervisor and no boot: a RISC-V RVA23 interpreter starts the
+There is no virtual hardware and no boot: a RISC-V RVA23 interpreter starts the
 programs, a JIT compiles their hot code to WebAssembly modules, and the Linux
 system calls are implemented in Rust. Each VM is one
 WebAssembly instance with its own in-memory disk.
@@ -29,6 +29,30 @@ const { code, stdout } = await vm.exec('uname -a', { timeout: 10000 });
 
 `vm.snapshot()` copies a VM with its running programs; `VM.restore()` starts
 any number of copies from it.
+
+## Many VMs
+
+```js
+import { createHypervisor } from './host/node.mjs';
+const hv = await createHypervisor({ memory: 4 * 2 ** 30 });
+const vm = await hv.create({ name: 'agent-1', memory: 512 * 2 ** 20, cpus: 0.5 });
+await vm.exec('echo hello > file');
+const copy = await vm.clone('agent-2');
+await vm.setLimits({ cpus: 1, weight: 2 });
+```
+
+The hypervisor spreads VMs over threads. They share CPU time by `weight`, and
+`cpus` caps one VM. `memory` is a hard limit that includes the VM's files:
+writes fail above it, or the largest process is killed. `apt-get install` needs
+about 512 MB.
+
+A VM whose programs all wait for 2 seconds is put to sleep: only its difference
+to the template stays, compressed, and the next call or timer wakes it up. VMs
+with open TCP connections stay awake. Everything is in the memory of one
+process; nothing is stored on disk.
+
+Copies of a VM get different random numbers from the kernel (`/dev/urandom`), but
+a shell that was already running continues with the same `$RANDOM` sequence.
 
 ## Browser
 
@@ -70,6 +94,6 @@ the token can open TCP connections through the Worker.
 | `crates/core` | CPU, memory, file system, processes, system calls |
 | `crates/cli` | Image builder and a native runner for development (no network) |
 | `crates/wasm` | WebAssembly interface |
-| `host` | JavaScript host (`vm.mjs`) and Node front end |
+| `host` | JavaScript host (`vm.mjs`), hypervisor and Node front end |
 | `web`, `worker` | Browser page, Cloudflare Worker |
 | `tests/isa` | Compares about 3900 instruction cases with QEMU; `WASMOS_JIT=1` compiles everything |

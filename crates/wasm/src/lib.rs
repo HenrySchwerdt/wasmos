@@ -76,8 +76,8 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
 pub extern "C" fn boot(ptr: *mut u8, len: usize, memory_limit: u32) -> i32 {
     let d = take(ptr, len);
     match Kernel::new(Box::new(Js), &d) {
-        Some(mut k) => {
-            k.frame_limit = memory_limit as usize / 4096;
+        Some(k) => {
+            set_memory(memory_limit);
             KERNEL.with(|c| *c.borrow_mut() = Some(k));
             0
         }
@@ -182,23 +182,49 @@ pub extern "C" fn out_ptr() -> *const u8 {
     OUT.with(|o| o.borrow().as_ptr())
 }
 
+/// Memory that the guest may use, in bytes.
+#[no_mangle]
+pub extern "C" fn set_memory(bytes: u32) {
+    wasmos_core::frames::pool().limit = (bytes as usize / 4096).max(1024);
+}
+
 /// 0: system calls, 1: frames in use, 2: processes, 3: image chunks loaded,
-/// 4: compiled regions, 5: compiled modules
+/// 4: compiled regions, 5: compiled modules, 6: memory in use in units of
+/// 4 KiB, 7: processes killed for lack of memory
 #[no_mangle]
 pub extern "C" fn stat(what: u32) -> f64 {
     with(|k| match what {
         0 => k.syscalls as f64,
         1 => wasmos_core::frames::pool().used() as f64,
+        6 => (wasmos_core::frames::pool().used() + wasmos_core::frames::pool().extra) as f64,
+        7 => k.oom_kills as f64,
         2 => k.procs.len() as f64,
         4 => wasmos_core::jit::jit().regions as f64,
         5 => wasmos_core::jit::jit().modules as f64,
         _ => image().loaded as f64,
     })
 }
-/// Free cached image pages, for instance before a snapshot.
+/// Before a snapshot: clear free memory. For a template the caches stay and
+/// are marked as part of it (1), or only image pages that were
+/// used (2), which keeps it
+/// small; else they are freed, except a template's.
 #[no_mangle]
-pub extern "C" fn evict() -> usize {
-    image().evict()
+pub extern "C" fn trim(template: u32) {
+    with(|k| {
+        if template != 0 {
+            if template == 2 {
+                image().evict_untouched();
+            }
+            image().pin();
+            if template == 2 {
+                k.reclaim(true);
+            }
+            wasmos_core::frames::pool().pin_code();
+        } else {
+            k.reclaim(true);
+        }
+        wasmos_core::frames::pool().scrub();
+    })
 }
 
 

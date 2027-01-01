@@ -64,3 +64,10 @@ test('a snapshot carries running programs', async () => {
   );
   assert.deepEqual(answers, ['42a\n', '42b\n']);
 });
+test('find ends in /proc and stays on one file system', async () => {
+  const vm = await createVM();
+  const r = await vm.exec('find /proc/self/task | grep -c /task; find / -xdev | grep -c ^/proc/; find / >/dev/null 2>&1; echo end', { timeout: 20000 });
+  const [all, below, end] = r.stdout.split('\n');
+  assert.ok(all > 10 && all < 100, all);
+  assert.deepEqual([below, end], ['0', 'end']);
+});

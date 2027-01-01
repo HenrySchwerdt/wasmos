@@ -1,6 +1,8 @@
 // Platform-neutral host for the wasmos VM. Works in Node, browsers and
 // Cloudflare Workers; the platform supplies image loading and TCP.
 
+import { Scheduler } from './scheduler.mjs';
+
 const te = new TextEncoder();
 // (func (return_call 0))
 const TAIL_CALLS = WebAssembly.validate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11));
@@ -61,6 +63,59 @@ export class Process {
   }
 }
 
+/** Start a command with `spawn` and wait for its end. */
+export async function collect(spawn, cmd, { stdin, timeout, ...options } = {}) {
+  const input = stdin ?? null;
+  const proc = await spawn(typeof cmd === 'string' ? ['/bin/bash', '-c', cmd] : cmd, { ...options, input });
+  const out = { 1: [], 2: [] };
+  for (const [d, stream] of proc.buffered.splice(0)) out[stream].push(d);
+  proc.onoutput = (d, stream) => out[stream].push(d);
+  // `spawn` may have sent it already.
+  if (!proc.fed) proc.write(input, true);
+  let timer;
+  let timedOut = false;
+  if (timeout) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill(9);
+    }, timeout);
+  }
+  const code = await proc.exit;
+  clearTimeout(timer);
+  const text = async (l) => await new Blob(l).text();
+  return { code, stdout: await text(out[1]), stderr: await text(out[2]), timedOut };
+}
+
+/** Numbers of the 4 KiB pages that are not zero, or differ from a template. */
+function changedPages(all, template) {
+  const words = new Int32Array(all.buffer);
+  const base = template && new Int32Array(template.memory.buffer, template.memory.byteOffset, template.memory.length / 4);
+  const pages = [];
+  let k = 0;
+  for (let p = 0; p < all.length / 4096; p++) {
+    const at = p * 1024;
+    let differs = false;
+    if (base && k < template.pages.length && template.pages[k] === p) {
+      const b = k++ * 1024;
+      for (let i = 0; i < 1024 && !differs; i++) differs = words[at + i] !== base[b + i];
+    } else {
+      for (let i = 0; i < 1024 && !differs; i++) differs = words[at + i] !== 0;
+    }
+    if (differs) pages.push(p);
+  }
+  return Uint32Array.from(pages);
+}
+
+/** Copy 4 KiB pages to their places; neighbours in one go. */
+function putPages(all, pages, data) {
+  for (let i = 0; i < pages.length; ) {
+    let n = 1;
+    while (i + n < pages.length && pages[i + n] === pages[i] + n) n++;
+    all.set(data.subarray(i * 4096, (i + n) * 4096), pages[i] * 4096);
+    i += n;
+  }
+}
+
 export class VM {
   /**
    * options:
@@ -68,10 +123,14 @@ export class VM {
    *   load(name)   returns gzip data of an image file: "index" or a chunk number
    *   connect({hostname, port, onopen, ondata, onclose}) opens TCP and returns
    *                {write(bytes), end(), destroy(), pause(), resume()}; optional
-   *   memoryLimit  bytes above which cached image pages are dropped
+   *   memoryLimit  bytes that the guest may use, including its files. Above it
+   *                writes fail, or the largest process is killed.
+   *   scheduler    shared by VMs that run on the same thread; optional
+   *   weight, cpus share of the CPU time, and upper limit (1 is a full core)
    *   slice        milliseconds of guest work before the event loop runs
    *   jit          jumps to a place before it is compiled; 0 interprets only,
    *                for platforms that cannot compile at run time
+   *   onidle(ms)   all programs wait, for an event or at most `ms`; optional
    *   turns        scheduler turns per slice, for platforms with a frozen clock
    */
   static async create(options) {
@@ -85,22 +144,28 @@ export class VM {
     return vm;
   }
 
-  /** Continue from a snapshot; much cheaper than `create`. */
-  static async restore(options, snapshot) {
+  /**
+   * Continue from a snapshot; much cheaper than `create`. One that was made
+   * with a template needs the same template here.
+   */
+  static async restore(options, snapshot, template) {
     const vm = new VM(options);
-    vm.clock = snapshot.clock - performance.now();
+    // For the guest, time stood still; `elapsed` makes it notice the pause.
+    const elapsed = options.elapsed ? Date.now() - snapshot.date : 0;
+    vm.clock = snapshot.clock + elapsed - performance.now();
     vm.instantiate();
     const data = snapshot.gzip ? await gunzip(snapshot.memory) : snapshot.memory;
     const mem = vm.x.memory;
+    // Initial data of the module; what is added now is zero.
+    new Uint8Array(mem.buffer).fill(0);
     const missing = snapshot.size - mem.buffer.byteLength;
     if (missing > 0) mem.grow(missing / 65536);
-    // Pages that are all zero were left out.
     const all = new Uint8Array(mem.buffer);
-    const map = snapshot.pages;
-    all.fill(0);
-    for (let i = 0; i < map.length; i++) all.set(data.subarray(i * 4096, (i + 1) * 4096), map[i] * 4096);
+    if (template) putPages(all, template.pages, template.memory);
+    putPages(all, snapshot.pages, data);
     // The snapshot refers to compiled code of its own instance.
     vm.startJit();
+    vm.x.set_memory(vm.options.memoryLimit);
     for (const pid of snapshot.pids) vm.processes.set(pid, new Process(vm, pid));
     for (const id of snapshot.sockets) vm.x.net_eof(id);
     return vm;
@@ -112,7 +177,7 @@ export class VM {
     this.sockets = new Map();
     this.pending = new Map();
     this.clock = 1000;
-    this.running = false;
+    this.scheduler = this.options.scheduler ?? new Scheduler();
   }
 
   instantiate() {
@@ -186,10 +251,11 @@ export class VM {
     try {
       const d = await job;
       this.pass(d, (p, n) => this.x.chunk_ready(id, p, n));
+      // First, because the guest may run at once and find nothing more to do.
+      this.pending.delete(id);
       this.wake();
     } catch (e) {
       this.fail(new Error(`image chunk ${id} cannot be loaded: ${e.message}`));
-    } finally {
       this.pending.delete(id);
     }
   }
@@ -230,13 +296,7 @@ export class VM {
 
   /** Something changed: run the guest soon. */
   wake() {
-    this.signalled = true;
-    if (this.kick) {
-      const k = this.kick;
-      this.kick = null;
-      k();
-    }
-    if (!this.running) void this.pump();
+    if (!this.error && !this.stopped) this.scheduler.wake(this);
   }
 
   fail(error) {
@@ -245,35 +305,33 @@ export class VM {
     this.processes.clear();
   }
 
-  async pump() {
-    this.running = true;
+  /** Called by the scheduler: run one slice. */
+  step() {
+    if (this.error || this.stopped) return 'wait';
+    let r;
     try {
-      for (;;) {
-        this.signalled = false;
-        const r = this.x.run(this.options.slice, this.options.turns);
-        if (r === -2) return;
-        if (this.paused) {
-          this.paused = false;
-          for (const s of this.sockets.values()) s.resume?.();
-        }
-        if (r === -1) {
-          await yieldNow();
-          continue;
-        }
-        if (this.signalled) continue;
-        await new Promise((resolve) => {
-          this.kick = resolve;
-          if (r >= 0) this.timer = setTimeout(resolve, Math.min(r + 0.5, 2 ** 31 - 1));
-        });
-        clearTimeout(this.timer);
-        this.kick = null;
-      }
+      r = this.x.run(this.options.slice, this.options.turns);
     } catch (e) {
       // A trap in the emulator; the VM cannot go on.
       this.fail(e);
-    } finally {
-      this.running = false;
+      return 'wait';
     }
+    if (this.paused) {
+      this.paused = false;
+      for (const s of this.sockets.values()) s.resume?.();
+    }
+    if (r === -1) return 'again';
+    const ms = r < 0 ? Infinity : r;
+    this.options.onidle?.(ms);
+    return ms === Infinity ? 'wait' : ms;
+  }
+
+  /** Never run again. The VM can still be read and copied. */
+  stop() {
+    this.stopped = true;
+    this.scheduler.remove(this);
+    for (const s of this.sockets.values()) s.destroy();
+    this.sockets.clear();
   }
 
   // --- API -----------------------------------------------------------------
@@ -302,23 +360,8 @@ export class VM {
   }
 
   /** Run a shell command (or argv) to its end and collect the output. */
-  async exec(cmd, { stdin, timeout, ...options } = {}) {
-    const proc = this.spawn(typeof cmd === 'string' ? ['/bin/bash', '-c', cmd] : cmd, options);
-    const out = { 1: [], 2: [] };
-    proc.onoutput = (d, stream) => out[stream].push(d);
-    proc.write(stdin ?? null, true);
-    let timer;
-    let timedOut = false;
-    if (timeout) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        proc.kill(9);
-      }, timeout);
-    }
-    const code = await proc.exit;
-    clearTimeout(timer);
-    const text = async (l) => await new Blob(l).text();
-    return { code, stdout: await text(out[1]), stderr: await text(out[2]), timedOut };
+  async exec(cmd, options) {
+    return collect((argv, o) => this.spawn(argv, o), cmd, options);
   }
 
   writeFile(path, data, mode = 0o644) {
@@ -341,33 +384,31 @@ export class VM {
 
   /**
    * Copy the whole state of the VM. Running programs are part of it; open TCP
-   * connections are not and look closed after `restore`.
+   * connections are not and look closed after `restore`. With `template`, only
+   * pages that differ from it are kept. `asTemplate` makes such a
+   * template; "small" leaves out decoded code, for sending it over a network.
    */
-  async snapshot({ compress = true } = {}) {
+  async snapshot({ compress = true, template, asTemplate = false } = {}) {
     while (this.pending.size) await Promise.all(this.pending.values());
-    this.x.evict();
+    // Puts back the code that compiled code had replaced.
+    this.x.jit_enable(0, 0, 0, 0);
+    this.x.trim(asTemplate === 'small' ? 2 : asTemplate ? 1 : 0);
     const all = new Uint8Array(this.x.memory.buffer);
-    const words = new BigUint64Array(all.buffer);
-    const pages = [];
-    for (let p = 0; p < all.length / 4096; p++) {
-      for (let i = p * 512, e = i + 512; i < e; i++) {
-        if (words[i] !== 0n) {
-          pages.push(p);
-          break;
-        }
-      }
-    }
+    const pages = changedPages(all, template);
     const memory = new Uint8Array(pages.length * 4096);
-    pages.forEach((p, i) => memory.set(all.subarray(p * 4096, (p + 1) * 4096), i * 4096));
-    return {
+    for (let i = 0; i < pages.length; i++) memory.set(all.subarray(pages[i] * 4096, (pages[i] + 1) * 4096), i * 4096);
+    const snapshot = {
       size: all.length,
-      pages: Uint32Array.from(pages),
+      pages,
       clock: this.clock + performance.now(),
+      date: Date.now(),
       pids: [...this.processes.keys()],
       sockets: [...this.sockets.keys()],
       gzip: compress,
-      memory: compress ? await gzip(memory) : memory,
     };
+    if (!this.stopped) this.startJit();
+    snapshot.memory = compress ? await gzip(memory) : memory;
+    return snapshot;
   }
 
   stats() {
@@ -375,27 +416,14 @@ export class VM {
       syscalls: this.x.stat(0),
       guestMemory: this.x.stat(1) * 4096,
       processes: this.x.stat(2),
+      sockets: this.sockets.size,
       chunks: this.x.stat(3),
       regions: this.x.stat(4),
       modules: this.x.stat(5),
+      memory: this.x.stat(6) * 4096,
+      oomKills: this.x.stat(7),
       wasmMemory: this.x.memory.buffer.byteLength,
+      cpu: this.share?.used ?? 0,
     };
   }
 }
-
-/** Let I/O callbacks run without the delay of nested timers. */
-const yieldNow = (() => {
-  if (typeof setImmediate === 'function') return () => new Promise((r) => setImmediate(r));
-  if (typeof MessageChannel === 'function') {
-    return () =>
-      new Promise((r) => {
-        const c = new MessageChannel();
-        c.port1.onmessage = () => {
-          c.port1.close();
-          r();
-        };
-        c.port2.postMessage(0);
-      });
-  }
-  return () => new Promise((r) => setTimeout(r, 0));
-})();

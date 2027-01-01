@@ -117,6 +117,7 @@ struct Cuts {
 
 impl Drop for PageJit {
     fn drop(&mut self) {
+        pool().extra -= size_of::<CodePage>() / PAGE;
         if self.id != 0 {
             let j = jit();
             j.pages.remove(&self.id);

@@ -993,8 +993,8 @@ impl Kernel {
             178 => Ok(t.tid as i64),
             179 => {
                 let mut b = [0u8; 112];
-                let total = 2u64 << 30;
-                let free = total.saturating_sub((pool().used() * PAGE) as u64);
+                let total = (pool().limit.min(1 << 20) * PAGE) as u64;
+                let free = total.saturating_sub(((pool().used() + pool().extra) * PAGE) as u64);
                 for (o, v) in [(0, (mono_ns() - self.boot_ns) / 1_000_000_000), (32, total), (40, free)] {
                     b[o..o + 8].copy_from_slice(&v.to_le_bytes());
                 }
@@ -2219,6 +2219,18 @@ impl Kernel {
         if flags & CLONE_PIDFD != 0 {
             mm.prepare_write(pidfd, 4)?;
         }
+        if flags & CLONE_VM == 0 && pool().full() {
+            // Try again once after caches were dropped.
+            if self.fork_retry == t.tid {
+                self.fork_retry = 0;
+                return Err(ENOMEM.into());
+            }
+            self.fork_retry = t.tid;
+            self.fork_waits = true;
+            pool().oom = true;
+            return Err(Stop::Block);
+        }
+        self.fork_retry = 0;
         let tid = self.new_pid();
         if flags & CLONE_PARENT_SETTID != 0 {
             mm.w32(ptid, tid as u32)?;
@@ -2554,6 +2566,12 @@ fn found_path(f: &Found) -> Vec<u8> {
 fn write_inode(i: &InodeRef, mut pos: u64, mut d: &[u8]) -> Res<usize> {
     let mut n = 0;
     while !d.is_empty() {
+        if pool().full() && crate::fs::image().evict() == 0 {
+            if n > 0 {
+                break;
+            }
+            return Err(ENOSPC.into());
+        }
         let k = d.len().min(PAGE - pos as usize % PAGE);
         match i.write_page(pos, &d[..k]) {
             Ok(()) => {}
@@ -2578,6 +2596,8 @@ fn rusage(cpu: u64, rss_kb: u64) -> [u8; 144] {
 
 #[derive(Default)]
 pub struct Stat {
+    /// /proc is another file system, so that `find -xdev` leaves it out.
+    proc: bool,
     ino: u64,
     mode: u32,
     nlink: u32,
@@ -2591,6 +2611,7 @@ pub struct Stat {
 
 fn stat_inode(i: &Inode) -> Stat {
     Stat {
+        proc: matches!(i.kind, Kind::Proc(_)),
         ino: i.ino,
         mode: i.mode.get(),
         nlink: i.nlink.get(),
@@ -2606,7 +2627,7 @@ fn stat_inode(i: &Inode) -> Stat {
 impl Stat {
     fn pack(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(128);
-        for v in [1, self.ino, self.mode as u64 | (self.nlink as u64) << 32, self.uid as u64 | (self.gid as u64) << 32, self.rdev, 0, self.size, 4096, self.blocks] {
+        for v in [1 + self.proc as u64, self.ino, self.mode as u64 | (self.nlink as u64) << 32, self.uid as u64 | (self.gid as u64) << 32, self.rdev, 0, self.size, 4096, self.blocks] {
             b.extend(v.to_le_bytes());
         }
         for t in self.times {
@@ -2633,7 +2654,7 @@ impl Stat {
             b.extend((t / 1_000_000_000).to_le_bytes());
             b.extend((t % 1_000_000_000).to_le_bytes());
         }
-        for v in [(self.rdev >> 8) as u32, self.rdev as u32 & 255, 0, 1] {
+        for v in [(self.rdev >> 8) as u32, self.rdev as u32 & 255, 0, 1 + self.proc as u32] {
             b.extend(v.to_le_bytes());
         }
         b.resize(256, 0);
