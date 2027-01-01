@@ -3,8 +3,9 @@
 Ubuntu 26.04 Server userland in WebAssembly, written in Rust. Runs unmodified
 Ubuntu packages (`riscv64`) in Node, in the browser and on Cloudflare Workers.
 
-There is no hypervisor and no boot: a RISC-V RVA23 interpreter runs the
-programs, and the Linux system calls are implemented in Rust. Each VM is one
+There is no hypervisor and no boot: a RISC-V RVA23 interpreter starts the
+programs, a JIT compiles their hot code to WebAssembly modules, and the Linux
+system calls are implemented in Rust. Each VM is one
 WebAssembly instance with its own in-memory disk.
 
 ## Use
@@ -52,8 +53,12 @@ the token can open TCP connections through the Worker.
 
 ## Limits
 
-- Pure interpreter: on CPU-bound code about 6 times slower than QEMU's JIT and
-  about 20 times slower than native x86 (`tests/bench`).
+- CPU-bound code runs about as fast as in QEMU's user mode: 3 to 5 times slower
+  than native x86 in `tests/bench` and gzip, 10 to 30 times slower in perl and
+  bash, and more where native programs use special CPU instructions (sha256).
+- No JIT on Cloudflare Workers, which cannot compile WebAssembly at run time.
+  The interpreter there is 2 to 6 times slower. `jit: 0` turns the JIT off
+  elsewhere.
 - One CPU core per VM. No kernel modules, containers, GPU or systemd services.
 - Outgoing TCP and DNS only.
 - Files live in memory; use snapshots to keep them.
@@ -67,4 +72,4 @@ the token can open TCP connections through the Worker.
 | `crates/wasm` | WebAssembly interface |
 | `host` | JavaScript host (`vm.mjs`) and Node front end |
 | `web`, `worker` | Browser page, Cloudflare Worker |
-| `tests/isa` | Compares about 3900 instruction cases with QEMU |
+| `tests/isa` | Compares about 3900 instruction cases with QEMU; `WASMOS_JIT=1` compiles everything |
