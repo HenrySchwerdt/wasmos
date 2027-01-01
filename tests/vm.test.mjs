@@ -81,3 +81,35 @@ test('pseudo terminals', async () => {
   );
   assert.equal(r.stdout, '/dev/pts/0\r\n0 0\r\nyes\r\npts/0\r\ncode 3\n');
 });
+test('tar unpacks, and openat2 keeps to its limits', async () => {
+  const vm = await createVM();
+  const r = await vm.exec(
+    `cd /tmp; mkdir a; echo in > a/f; ln -s /etc/hostname a/abs; ln -s ../out a/up; ln -s f a/ok; echo o > out
+     tar -czf t.tgz -C / etc && mkdir x && tar -xzf t.tgz -C x && diff -r --no-dereference /etc x/etc && echo same
+     perl -e '
+       opendir(my $d, "a"); my $fd = fileno($d);
+       for (["f", 8], ["ok", 8], ["abs", 8], ["up", 8], ["../out", 8], ["/f", 8], ["/f", 16], ["../f", 16], ["abs", 16], ["ok", 4], ["f", 4]) {
+         my ($p, $l) = @$_; my $how = pack("QQQ", 0, 0, $l);
+         my $r = syscall(437, $fd, $p, $how, 24); print $r >= 0 ? "ok" : $! + 0, " ";
+       }'`,
+    { timeout: 20000 },
+  );
+  assert.equal(r.stdout, 'same\nok ok 18 18 18 18 ok ok 2 40 ok ', r.stderr);
+});
+test('code compiled in advance works in another VM, also without a compiler', async () => {
+  const cmd = `perl -e 'my %h; $h{$_ % 7} += $_ for 1..30000; print join ",", map { $h{$_} } 0..6'; for i in {1..200}; do ((s += i * i)); done; echo " $s"`;
+  const first = await createVM({ code: null, jit: 0 });
+  const { stdout } = await first.exec(cmd);
+  first.recordCode(50);
+  assert.equal((await first.exec(cmd)).stdout, stdout);
+  const code = new WebAssembly.Module(first.exportCode());
+  const options = { ...nodeOptions(), code, strict: true };
+  for (const jit of [0, 50]) {
+    const vm = await VM.create({ ...options, jit });
+    assert.equal((await vm.exec(cmd)).stdout, stdout);
+    // It survives a snapshot, where table indices are given out again.
+    const again = await VM.restore({ ...options, jit }, await vm.snapshot());
+    assert.equal((await again.exec(cmd)).stdout, stdout);
+    if (!jit) assert.equal(again.stats().regions, 0);
+  }
+});

@@ -18,6 +18,10 @@ cpSync('target/wasm32-unknown-unknown/release/wasmos.wasm', 'dist/wasmos.wasm');
 cpSync('node_modules/@xterm/xterm/lib/xterm.mjs', 'dist/vendor/xterm.mjs');
 cpSync('node_modules/@xterm/xterm/css/xterm.css', 'dist/vendor/xterm.css');
 cpSync('node_modules/@xterm/addon-fit/lib/addon-fit.mjs', 'dist/vendor/addon-fit.mjs');
+// What common programs run, compiled in advance.
+const release = 'target/wasm32-unknown-unknown/release';
+execFileSync(process.execPath, ['scripts/precompile.mjs', 'image', `${release}/code.wasm`], { stdio: 'inherit' });
+cpSync(`${release}/code.wasm`, 'dist/code.wasm');
 // A machine that has run common programs and waits at a prompt: one download
 // instead of many, and no start of the shell.
 const { createVM } = await import('../host/node.mjs');
@@ -74,4 +78,4 @@ vm.stop();
 // A saved machine only fits the exact build that saved it.
 const hash = (...files) => files.reduce((h, f) => h.update(readFileSync(f)), createHash('sha256')).digest('hex').slice(0, 16);
 const parts = ['dist/wasmos.wasm', 'dist/image/index.gz'];
-writeFileSync('dist/version.json', JSON.stringify({ version: hash(...parts), files: hash(...parts, 'scripts/build.mjs', 'scripts/desktop.sh', 'scripts/jwmrc', 'host/start.mjs'), next }));
+writeFileSync('dist/version.json', JSON.stringify({ version: hash(...parts), files: hash(...parts, 'scripts/build.mjs', 'scripts/desktop.sh', 'scripts/jwmrc', 'scripts/precompile.mjs', 'host/start.mjs'), next }));

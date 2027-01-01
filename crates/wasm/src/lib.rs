@@ -238,6 +238,27 @@ pub extern "C" fn jit_enable(threshold: u32, tail_calls: u32, fma: u32, table: u
     let install: wasmos_core::jit::Install = |code, table| unsafe { jit(code.as_ptr(), code.len(), table) != 0 };
     wasmos_core::jit::jit().enable((threshold > 0).then_some(install), tail_calls != 0, fma != 0, threshold as u16, table)
 }
+/// Use code that was compiled in advance: the contents of the section "regions"
+/// of its module, whose functions are in the table from `base` on. Call it
+/// after `jit_enable`. Returns 0 if it does not fit.
+#[no_mangle]
+pub extern "C" fn jit_ready(ptr: *mut u8, len: usize, base: u32) -> u32 {
+    let d = take(ptr, len);
+    wasmos_core::jit::jit().ready(&d, base) as u32
+}
+/// Record what is compiled from now on.
+#[no_mangle]
+pub extern "C" fn jit_record() {
+    wasmos_core::jit::jit().record = true;
+}
+/// Everything recorded as one module. Returns its size; the data is at `out_ptr`.
+#[no_mangle]
+pub extern "C" fn jit_export() -> usize {
+    OUT.with(|o| {
+        *o.borrow_mut() = wasmos_core::jit::jit().export();
+        o.borrow().len()
+    })
+}
 use wasmos_core::{interp::Cpu, mm::Mm};
 /// # Safety
 /// Only for compiled code.

@@ -32,6 +32,8 @@ pub struct CodePage {
     /// Part of a template, see `Pool::pin_code`.
     pub pinned: bool,
     pub raw: *const u8,
+    /// Of the raw code.
+    pub hash: u64,
     pub jit: crate::jit::PageJit,
 }
 

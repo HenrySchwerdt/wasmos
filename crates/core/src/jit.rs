@@ -8,6 +8,11 @@
 //! table index. Another process may have something else in the neighbouring
 //! pages, so a region checks each of them when it first gets there.
 //!
+//! Regions know pages by a hash of their contents and by distance only, so they
+//! work wherever the same code is mapped, also in other VMs. `export` turns
+//! what was recorded into one module, and `ready` makes a VM use it: a page
+//! gets its regions as soon as it runs, without any warming up.
+//!
 //! The control-flow graph is turned into wasm blocks and loops by walking the
 //! dominator tree (Ramsey, "Beyond Relooper"). Edges that would make it
 //! irreducible leave the region instead.
@@ -15,11 +20,13 @@
 use crate::frames::{pool, PAGE};
 use crate::insn::{decode, CodePage, Insn, Op, SLOTS};
 use crate::interp::Cpu;
-use crate::mm::{CTlbEntry, Mm, TlbEntry, Trap, CTLB_MASK, TLB_MASK};
+use crate::mm::{decode_slot, CTlbEntry, Mm, TlbEntry, Trap, CTLB_MASK, TLB_MASK};
 use crate::{fp, vector};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{offset_of, size_of};
 
+/// Increase it when regions change in a way that `abi` does not notice.
+const VERSION: usize = 1;
 /// Instructions per region.
 const MAX_INSNS: usize = 300;
 const MAX_PAGES: usize = 12;
@@ -44,8 +51,6 @@ pub type Install = fn(&[u8], u32) -> bool;
 struct Queued {
     page: u64,
     slot: u16,
-    /// Other pages that the code was made from.
-    deps: Vec<u64>,
     index: u32,
     code: Vec<u8>,
 }
@@ -69,6 +74,15 @@ pub struct Jit {
     trap: Option<Trap>,
     pub regions: u32,
     pub modules: u32,
+    /// Keep the code of all regions for `export`.
+    pub record: bool,
+    recorded: BTreeMap<(u64, u16), Vec<u8>>,
+    /// Regions that were compiled in advance, by page contents and slot. The
+    /// first has table index `ready_base`.
+    ready: Vec<(u64, u16)>,
+    ready_base: u32,
+    /// Changes with `ready`; pages remember which they have seen.
+    epoch: u32,
 }
 
 static mut FLAG: u32 = 0;
@@ -92,6 +106,11 @@ static mut JIT: Jit = Jit {
     trap: None,
     regions: 0,
     modules: 0,
+    record: false,
+    recorded: BTreeMap::new(),
+    ready: Vec::new(),
+    ready_base: 0,
+    epoch: 0,
 };
 
 #[inline(always)]
@@ -106,8 +125,7 @@ pub struct PageJit {
     id: u64,
     /// slot -> original instruction, table index
     entries: BTreeMap<u16, (Insn, u32)>,
-    /// Regions of other pages (id, slot) that contain code of this one.
-    users: Vec<(u64, u16)>,
+    epoch: u32,
     /// Accesses whose group kept crossing a page boundary.
     cuts: BTreeMap<u16, Cuts>,
 }
@@ -126,20 +144,37 @@ impl Drop for PageJit {
         if self.id != 0 {
             let j = jit();
             j.pages.remove(&self.id);
-            j.free.extend(self.entries.values().map(|e| e.1).filter(|i| *i != NO_FUNC));
-            for (id, slot) in &self.users {
-                let Some(p) = j.pages.get(id) else { continue };
-                // SAFETY: pages in the map are alive.
-                let p = unsafe { &mut **p };
-                if let Some((insn, f)) = p.jit.entries.remove(slot) {
-                    if f != NO_FUNC {
-                        p.slots[*slot as usize] = insn;
-                        j.free.push(f);
-                    }
-                }
+            for (_, f) in self.entries.values() {
+                j.release(*f);
             }
         }
     }
+}
+
+/// Different if code of one build does not work in another.
+fn abi() -> u64 {
+    let mut h = 0u64;
+    for v in [
+        VERSION,
+        size_of::<CTlbEntry>(),
+        size_of::<TlbEntry>(),
+        CTLB_MASK as usize,
+        TLB_MASK as usize,
+        offset_of!(Mm, ctlb),
+        offset_of!(Mm, tlb_r),
+        offset_of!(Mm, tlb_w),
+        offset_of!(Cpu, pc),
+        offset_of!(Cpu, x),
+        offset_of!(Cpu, f),
+        offset_of!(CodePage, hash),
+        core::ptr::addr_of!(LAST) as usize,
+        Op::Jit as usize,
+        Op::Fp as usize,
+        Op::VArith as usize,
+    ] {
+        h = (h ^ v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    }
+    h
 }
 
 type Region = extern "C" fn(*mut Cpu, i32, u64, *mut Mm) -> i32;
@@ -162,15 +197,90 @@ impl Jit {
                 }
             }
             p.jit.id = 0;
-            p.jit.users.clear();
         }
         self.queue.clear();
         self.free.clear();
+        // Zeros do not end up in snapshots.
+        self.ready.fill((0, 0));
+        self.ready = Vec::new();
+        self.epoch += 1;
         self.next_index = table;
         self.install = install;
         self.tail = tail;
         self.fma = fma;
         self.threshold = threshold.max(1);
+    }
+
+    fn release(&mut self, index: u32) {
+        let ready = index >= self.ready_base && index - self.ready_base < self.ready.len() as u32;
+        if index != NO_FUNC && !ready {
+            self.free.push(index);
+        }
+    }
+
+    /// Use regions that `export` listed and that the host has put into the
+    /// function table from `base` on. Call it after `enable`. False if they
+    /// were made by another version.
+    pub fn ready(&mut self, list: &[u8], base: u32) -> bool {
+        let Some((head, list)) = list.split_at_checked(8) else { return false };
+        if head != abi().to_le_bytes() || list.len() % 10 != 0 {
+            return false;
+        }
+        let (hash, slot) = (|d: &[u8]| u64::from_le_bytes(d[..8].try_into().unwrap()), |d: &[u8]| u16::from_le_bytes([d[8], d[9]]));
+        self.ready = list.chunks_exact(10).map(|d| (hash(d), slot(d))).collect();
+        self.ready_base = base;
+        self.epoch += 1;
+        self.ready.is_sorted()
+    }
+
+    /// A page is about to run: give it the regions that exist for it.
+    #[inline(always)]
+    pub fn enter(&mut self, page: &mut CodePage) {
+        if page.jit.epoch != self.epoch {
+            self.attach(page);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn attach(&mut self, page: &mut CodePage) {
+        page.jit.epoch = self.epoch;
+        let from = self.ready.partition_point(|r| r.0 < page.hash);
+        for (i, (hash, slot)) in self.ready.iter().enumerate().skip(from) {
+            if *hash != page.hash {
+                break;
+            }
+            if page.jit.entries.contains_key(slot) || *slot as usize >= SLOTS {
+                continue;
+            }
+            if page.slots[*slot as usize].op == Op::Undecoded {
+                // SAFETY: the page is alive.
+                unsafe { decode_slot(page.slots.as_ptr(), *slot as usize) };
+            }
+            let index = self.ready_base + i as u32;
+            page.jit.entries.insert(*slot, (page.slots[*slot as usize], index));
+            page.slots[*slot as usize] = Insn { op: Op::Jit, rd: 0, rs1: 0, rs2: 0, imm: index as i32 };
+        }
+        if !page.jit.entries.is_empty() {
+            self.id(page);
+        }
+    }
+
+    /// Everything that was recorded, as one module. It imports the table index
+    /// of its first region as `base`; the section "regions" is for `ready`.
+    pub fn export(&mut self) -> Vec<u8> {
+        self.flush();
+        let all = std::mem::take(&mut self.recorded);
+        let code: Vec<&[u8]> = all.values().map(|c| &c[..]).collect();
+        let mut m = module(&code, None, self.tail);
+        let mut b = vec![7];
+        b.extend(b"regions");
+        b.extend(abi().to_le_bytes());
+        for (hash, slot) in all.keys() {
+            b.extend(hash.to_le_bytes());
+            b.extend(slot.to_le_bytes());
+        }
+        section(&mut m, 0, &b);
+        m
     }
 
     #[inline(always)]
@@ -201,21 +311,15 @@ impl Jit {
         if page.slots[slot].op == Op::Undecoded || page.jit.entries.contains_key(&(slot as u16)) {
             return;
         }
-        let result = Compiler::compile(mm, pva, page, slot, self.tail, self.fma);
+        let code = Compiler::compile(mm, pva, page, slot, self.tail, self.fma);
         let id = self.id(page);
         page.jit.entries.insert(slot as u16, (page.slots[slot], NO_FUNC));
-        if let Some((code, pages)) = result {
-            let mut deps = Vec::new();
-            for p in pages {
-                let p = unsafe { &mut *p };
-                deps.push(self.id(p));
-                p.jit.users.push((id, slot as u16));
-            }
+        if let Some(code) = code {
             let index = self.free.pop().unwrap_or_else(|| {
                 self.next_index += 1;
                 self.next_index - 1
             });
-            self.queue.push(Queued { page: id, slot: slot as u16, deps, index, code });
+            self.queue.push(Queued { page: id, slot: slot as u16, index, code });
             if self.queue.len() >= BATCH || self.threshold == 1 {
                 self.flush();
             }
@@ -251,7 +355,7 @@ impl Jit {
         self.since = 0;
         let mut q = std::mem::take(&mut self.queue);
         q.retain(|q| {
-            let live = std::iter::once(&q.page).chain(&q.deps).all(|p| self.pages.contains_key(p));
+            let live = self.pages.contains_key(&q.page);
             if !live {
                 self.free.push(q.index);
             }
@@ -261,7 +365,9 @@ impl Jit {
         if q.is_empty() {
             return;
         }
-        let module = module(&q, self.tail);
+        let code: Vec<&[u8]> = q.iter().map(|q| &q.code[..]).collect();
+        let index: Vec<u32> = q.iter().map(|q| q.index).collect();
+        let module = module(&code, Some(&index), self.tail);
         if !install(&module, self.next_index) {
             self.install = None;
             return;
@@ -272,6 +378,9 @@ impl Jit {
             let p = unsafe { &mut *self.pages[&q.page] };
             p.jit.entries.get_mut(&q.slot).unwrap().1 = q.index;
             p.slots[q.slot as usize] = Insn { op: Op::Jit, rd: 0, rs1: 0, rs2: 0, imm: q.index as i32 };
+            if self.record {
+                self.recorded.insert((p.hash, q.slot), q.code);
+            }
         }
     }
 
@@ -293,6 +402,9 @@ impl Jit {
     #[cold]
     #[inline(never)]
     unsafe fn missed(&mut self, cpu: &Cpu, mm: &mut Mm, boundary: u64) -> Option<()> {
+        if !self.enabled() {
+            return None;
+        }
         let page = &mut *(mm.code_page(cpu.pc).ok()? as *mut CodePage);
         let slot = (cpu.pc as usize & (PAGE - 1)) / 2;
         let i = page.jit.entries.get(&(slot as u16)).map_or(page.slots[slot], |e| e.0);
@@ -309,7 +421,8 @@ impl Jit {
         } else {
             c.count -= 1;
         }
-        if c.count < 16 {
+        // Making regions again costs more than a few slow accesses.
+        if c.count < 4000 {
             return None;
         }
         c.count = 0;
@@ -324,7 +437,7 @@ impl Jit {
         if page.slots[slot].op == Op::Jit {
             let (insn, f) = page.jit.entries.remove(&(slot as u16))?;
             page.slots[slot] = insn;
-            self.free.push(f);
+            self.release(f);
             self.heat[(&page.slots[slot] as *const Insn as usize >> 3) & (HEAT - 1)] = self.threshold - 1;
         }
         None
@@ -434,13 +547,13 @@ mod w {
     pub const END: u8 = 0x0b; pub const BR: u8 = 0x0c; pub const RETURN: u8 = 0x0f;
     pub const CALL: u8 = 0x10; pub const RETURN_CALL: u8 = 0x12; pub const RETURN_CALL_INDIRECT: u8 = 0x13;
     pub const DROP: u8 = 0x1a; pub const SELECT: u8 = 0x1b;
-    pub const GET: u8 = 0x20; pub const SET: u8 = 0x21; pub const TEE: u8 = 0x22;
+    pub const GET: u8 = 0x20; pub const SET: u8 = 0x21; pub const TEE: u8 = 0x22; pub const GLOBAL_GET: u8 = 0x23;
     pub const I32_LOAD: u8 = 0x28; pub const I64_LOAD: u8 = 0x29; pub const I32_LOAD8_U: u8 = 0x2d;
     pub const I64_LOAD8_S: u8 = 0x30; pub const I64_LOAD8_U: u8 = 0x31; pub const I64_LOAD16_S: u8 = 0x32;
     pub const I64_LOAD16_U: u8 = 0x33; pub const I64_LOAD32_S: u8 = 0x34; pub const I64_LOAD32_U: u8 = 0x35;
     pub const I64_STORE: u8 = 0x37; pub const I64_STORE8: u8 = 0x3c; pub const I64_STORE16: u8 = 0x3d; pub const I64_STORE32: u8 = 0x3e;
     pub const I32_CONST: u8 = 0x41; pub const I64_CONST: u8 = 0x42;
-    pub const I32_EQZ: u8 = 0x45; pub const I32_EQ: u8 = 0x46; pub const I32_NE: u8 = 0x47; pub const I32_LT_S: u8 = 0x48;
+    pub const I32_EQZ: u8 = 0x45; pub const I32_EQ: u8 = 0x46; pub const I32_LT_S: u8 = 0x48;
     pub const I64_EQZ: u8 = 0x50; pub const I64_EQ: u8 = 0x51; pub const I64_NE: u8 = 0x52;
     pub const I64_LT_S: u8 = 0x53; pub const I64_LT_U: u8 = 0x54; pub const I64_LE_U: u8 = 0x58; pub const I64_GE_S: u8 = 0x59; pub const I64_GE_U: u8 = 0x5a;
     pub const F32_EQ: u8 = 0x5b; pub const F64_EQ: u8 = 0x61; pub const F64_LT: u8 = 0x63; pub const F64_LE: u8 = 0x65;
@@ -500,7 +613,9 @@ const F_LOOK_W: u32 = 5;
 const F_REGION: u32 = 6;
 
 /// All regions of a batch as one module.
-fn module(q: &[Queued], tail: bool) -> Vec<u8> {
+/// `index` tells where they go in the table; without, one after the other from
+/// an imported place.
+fn module(q: &[&[u8]], index: Option<&[u32]>, tail: bool) -> Vec<u8> {
     use w::{I32, I64};
     let mut m = b"\0asm\x01\0\0\0".to_vec();
     let mut b = vec![6];
@@ -519,7 +634,7 @@ fn module(q: &[Queued], tail: bool) -> Vec<u8> {
     }
     section(&mut m, 1, &b);
 
-    b = vec![5];
+    b = vec![5 + index.is_none() as u8];
     let import = |b: &mut Vec<u8>, name: &str, desc: &[u8]| {
         b.extend([1, b'e', name.len() as u8]);
         b.extend_from_slice(name.as_bytes());
@@ -530,6 +645,9 @@ fn module(q: &[Queued], tail: bool) -> Vec<u8> {
     for (n, t) in [("fill", 2), ("slow", 3), ("code", 4)] {
         import(&mut b, n, &[0, t]);
     }
+    if index.is_none() {
+        import(&mut b, "base", &[3, I32, 0]);
+    }
     section(&mut m, 2, &b);
 
     b.clear();
@@ -539,12 +657,20 @@ fn module(q: &[Queued], tail: bool) -> Vec<u8> {
     section(&mut m, 3, &b);
 
     b.clear();
-    leb(&mut b, q.len() as u32);
-    for (i, r) in q.iter().enumerate() {
-        b.extend([0, w::I32_CONST]);
-        sleb(&mut b, r.index as i64);
-        b.extend([w::END, 1]);
-        leb(&mut b, F_REGION + i as u32);
+    if let Some(index) = index {
+        leb(&mut b, q.len() as u32);
+        for (i, to) in index.iter().enumerate() {
+            b.extend([0, w::I32_CONST]);
+            sleb(&mut b, *to as i64);
+            b.extend([w::END, 1]);
+            leb(&mut b, F_REGION + i as u32);
+        }
+    } else {
+        b.extend([1, 0, w::GLOBAL_GET, 0, w::END]);
+        leb(&mut b, q.len() as u32);
+        for i in 0..q.len() {
+            leb(&mut b, F_REGION + i as u32);
+        }
     }
     section(&mut m, 9, &b);
 
@@ -555,8 +681,8 @@ fn module(q: &[Queued], tail: bool) -> Vec<u8> {
         b.extend_from_slice(&c);
     }
     for r in q {
-        leb(&mut b, r.code.len() as u32);
-        b.extend_from_slice(&r.code);
+        leb(&mut b, r.len() as u32);
+        b.extend_from_slice(r);
     }
     section(&mut m, 10, &b);
     m
@@ -879,6 +1005,11 @@ fn flow(s: i64, i: &Insn) -> Flow {
     }
 }
 
+/// Does it end in the next page?
+fn page_end(s: i64, i: &Insn) -> bool {
+    s.rem_euclid(SLOTS as i64) + len(i) > SLOTS as i64
+}
+
 impl Compiler<'_> {
     fn page(&mut self, d: i64) -> Option<*mut CodePage> {
         if let Some(p) = self.pages.iter().find(|p| p.0 == d) {
@@ -919,7 +1050,7 @@ impl Compiler<'_> {
         (slot == from).then(|| (to.wrapping_sub(self.pva) as i64) >> 1)
     }
 
-    /// Function body, and the pages besides the first that it came from.
+    /// Function body.
     fn compile(
         mm: &mut Mm,
         pva: u64,
@@ -927,7 +1058,7 @@ impl Compiler<'_> {
         entry: usize,
         tail: bool,
         fma: bool,
-    ) -> Option<(Vec<u8>, Vec<*mut CodePage>)> {
+    ) -> Option<Vec<u8>> {
         let mut c = Compiler {
             mm,
             pva,
@@ -959,13 +1090,13 @@ impl Compiler<'_> {
             h_used: 0,
         };
         let first = c.insn(entry as i64)?;
-        if matches!(flow(entry as i64, &first), Flow::Stop) {
+        // A region cannot check the page that its first instruction ends in.
+        if matches!(flow(entry as i64, &first), Flow::Stop) || page_end(entry as i64, &first) {
             return None;
         }
         c.discover(entry as i64);
         c.structure();
-        let pages = c.pages[1..].iter().map(|p| p.1).collect();
-        Some((c.generate(), pages))
+        Some(c.generate())
     }
 
     /// Find the blocks that belong to the region.
@@ -980,6 +1111,9 @@ impl Compiler<'_> {
         while let Some(mut s) = work.pop_front() {
             while code.len() < MAX_INSNS && !code.contains_key(&s) {
                 let Some(i) = self.insn(s) else { break };
+                if page_end(s, &i) {
+                    leaders.insert(s);
+                }
                 code.insert(s, i);
                 let next = s + len(&i);
                 let guess = if i.op == Op::Jalr { self.guess(s) } else { None };
@@ -1399,18 +1533,27 @@ impl Compiler<'_> {
         out
     }
 
-    /// The page of this block must be the one that was compiled.
+    /// The pages of this block must be the ones that were compiled.
     fn guard(&mut self, b: usize) {
+        let block = &self.blocks[b];
+        let d = block.at.div_euclid(SLOTS as i64);
+        let crosses = block.insns.iter().any(|(s, i)| page_end(*s, i));
+        self.guard_page(b, d);
+        if crosses {
+            self.guard_page(b, d + 1);
+        }
+    }
+    fn guard_page(&mut self, b: usize, d: i64) {
         use w::*;
-        let d = self.blocks[b].at.div_euclid(SLOTS as i64);
         if d == 0 {
             return;
         }
         let k = self.pages.iter().position(|p| p.0 == d).unwrap();
         let ok = self.page_base + k as u32;
-        let base = self.pages[k].1 as usize;
+        // SAFETY: as in `insn`
+        let hash = unsafe { (*self.pages[k].1).hash };
         self.c.get(ok).op(&[I32_EQZ, IF, VOID]);
-        // Its entry in the code TLB says so, mostly.
+        // Its entry in the code TLB says where it is, mostly.
         self.pc(d * PAGE as i64);
         let shift = 12 - size_of::<CTlbEntry>().trailing_zeros();
         let mask = (CTLB_MASK as i32) * size_of::<CTlbEntry>() as i32;
@@ -1419,7 +1562,8 @@ impl Compiler<'_> {
         self.c.mem(I64_LOAD, o + offset_of!(CTlbEntry, tag)).get(A).op(&[I64_EQ, IF, I32]);
         self.c.get(T).mem(I32_LOAD, o + offset_of!(CTlbEntry, base)).op(&[ELSE]);
         self.c.get(MM).get(A).n(CALL, F_CODE).op(&[END]);
-        self.c.i32(base as i32).op(&[I32_NE, IF, VOID]);
+        // Without a page this compares with what is at a fixed address.
+        self.c.mem(I64_LOAD, offset_of!(CodePage, hash)).i64(hash as i64).op(&[I64_NE, IF, VOID]);
         self.labels.extend([Label::Other, Label::Other]);
         self.pc(self.blocks[b].at * 2);
         self.c.set(NPC);

@@ -130,6 +130,8 @@ export class VM {
    *   slice        milliseconds of guest work before the event loop runs
    *   jit          jumps to a place before it is compiled; 0 interprets only,
    *                for platforms that cannot compile at run time
+   *   code         WebAssembly.Module with code that was compiled in advance,
+   *                see `exportCode`; also works where `jit` must be 0
    *   onidle(ms)   all programs wait, for an event or at most `ms`; optional
    *   turns        scheduler turns per slice, for platforms with a frozen clock
    */
@@ -172,7 +174,8 @@ export class VM {
   }
 
   constructor(options) {
-    this.options = { memoryLimit: 1024 * 1024 * 1024, slice: 10, jit: 4000, turns: 0xffffffff, ...options };
+    // With code from the start, only what runs long is worth compiling.
+    this.options = { memoryLimit: 1024 * 1024 * 1024, slice: 10, jit: options.code ? 40000 : 4000, turns: 0xffffffff, ...options };
     this.processes = new Map();
     this.sockets = new Map();
     this.pending = new Map();
@@ -226,7 +229,39 @@ export class VM {
   startJit() {
     const { memory, __indirect_function_table: table, jit_fill: fill, jit_slow: slow, jit_code: code } = this.x;
     this.jitImports = { e: { memory, table, fill, slow, code } };
-    this.x.jit_enable(this.options.jit, TAIL_CALLS ? 1 : 0, FMA ? 1 : 0, table.length);
+    const ready = this.options.code;
+    const list = ready && new Uint8Array(WebAssembly.Module.customSections(ready, 'regions')[0]);
+    let base = -1;
+    if (ready && TAIL_CALLS) {
+      base = table.length;
+      table.grow((list.length - 8) / 10);
+      try {
+        new WebAssembly.Instance(ready, { e: { ...this.jitImports.e, base } });
+      } catch (e) {
+        if (this.options.strict) throw e;
+        base = -1;
+      }
+    }
+    this.x.jit_enable(this.options.jit, TAIL_CALLS ? 1 : 0, this.options.portable || !FMA ? 0 : 1, table.length);
+    if (base >= 0 && !this.pass(list, (p, n) => this.x.jit_ready(p, n, base)) && this.options.strict) throw new Error('the code is from another version');
+  }
+
+  /** Use code from `exportCode` from now on. */
+  addCode(module) {
+    this.options.code = module;
+    if (!this.stopped) this.startJit();
+  }
+
+  /** Keep what is compiled from now on for `exportCode`. */
+  recordCode(jit) {
+    Object.assign(this.options, { jit, portable: true });
+    this.startJit();
+    this.x.jit_record();
+  }
+  /** Bytes of a module for the option `code` of any VM of the same version. */
+  exportCode() {
+    const n = this.x.jit_export();
+    return new Uint8Array(this.x.memory.buffer, this.x.out_ptr(), n).slice();
   }
 
   /** Copy data into the VM and hand it to `f(pointer, length)`. */

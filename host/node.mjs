@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Node front end: `node host/node.mjs [--tty] [--put guest=host] PROGRAM [ARG...]`
 import { readFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { Worker } from 'node:worker_threads';
 import net from 'node:net';
@@ -48,17 +48,30 @@ export function connect({ hostname, port, onopen, ondata, onclose }) {
   return { write: (d) => s.write(d), end: () => s.end(), destroy: () => s.destroy(), pause: () => s.pause(), resume: () => s.resume() };
 }
 
-export function nodeOptions({ image = path.join(root, 'image'), wasm = path.join(root, 'target/wasm32-unknown-unknown/release/wasmos.wasm') } = {}) {
+/** Modules by file, because all VMs should share their machine code. */
+const modules = new Map();
+function compiled(file) {
+  const key = `${file} ${statSync(file).mtimeMs}`;
+  if (!modules.has(key)) modules.set(key, new WebAssembly.Module(readFileSync(file)));
+  return modules.get(key);
+}
+
+/** `code`: file that scripts/precompile.mjs made, or null. */
+export function nodeOptions({ image = path.join(root, 'image'), wasm = path.join(root, 'target/wasm32-unknown-unknown/release/wasmos.wasm'), code = path.join(path.dirname(wasm), 'code.wasm') } = {}) {
   return {
-    module: new WebAssembly.Module(readFileSync(wasm)),
+    module: compiled(wasm),
+    ...(code && existsSync(code) && { code: compiled(code) }),
     load: (name) => readFile(path.join(image, `${name}.gz`)),
     connect,
   };
 }
-export const createVM = (options = {}) => VM.create({ ...nodeOptions(options), ...options });
+export const createVM = async (options = {}) => {
+  const own = nodeOptions(options);
+  return VM.create({ ...own, ...options, code: own.code });
+};
 
 /** Many VMs on several threads. Options: threads, and see `Hypervisor.create`. */
-export function createHypervisor({ threads = availableParallelism(), image, wasm, jit, ...options } = {}) {
+export function createHypervisor({ threads = availableParallelism(), image, wasm, code, jit, ...options } = {}) {
   const ports = Array.from({ length: threads }, () => {
     const w = new Worker(new URL('./node-thread.mjs', import.meta.url));
     // Same shape as a browser Worker.
@@ -67,7 +80,7 @@ export function createHypervisor({ threads = availableParallelism(), image, wasm
     w.on('error', (error) => port.onerror({ error }));
     return port;
   });
-  return Hypervisor.create({ ...options, ports, data: { image, wasm, jit } });
+  return Hypervisor.create({ ...options, ports, data: { image, wasm, code, jit } });
 }
 
 async function main() {
@@ -84,7 +97,7 @@ async function main() {
     args.push('/bin/bash', '-l');
     tty = process.stdin.isTTY;
   }
-  const vm = await createVM(process.env.WASMOS_JIT ? { jit: Number(process.env.WASMOS_JIT), strict: true } : {});
+  const vm = await createVM(process.env.WASMOS_JIT ? { jit: Number(process.env.WASMOS_JIT), code: null, strict: true } : {});
   for (const [guest, host] of puts) vm.writeFile(guest, readFileSync(host), 0o755);
   const size = () => ({ rows: process.stdout.rows || 24, cols: process.stdout.columns || 80 });
   const p = vm.spawn(args, { tty: tty ? size() : undefined });

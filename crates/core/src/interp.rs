@@ -258,7 +258,7 @@ fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exi
                         cross[0] = Jit::original(base, n);
                         base = cross.as_ptr().wrapping_sub(n);
                         ip = cross.as_ptr();
-                    } else if !missed {
+                    } else if JIT && !missed {
                         jit().touch(mm, pva, base, ip);
                     }
                 }

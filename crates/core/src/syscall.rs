@@ -29,6 +29,12 @@ impl Found {
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EMPTY_PATH: u64 = 0x1000;
+// Limits for openat2
+const RESOLVE_NO_XDEV: u32 = 1;
+const RESOLVE_NO_MAGICLINKS: u32 = 2;
+const RESOLVE_NO_SYMLINKS: u32 = 4;
+const RESOLVE_BENEATH: u32 = 8;
+const RESOLVE_IN_ROOT: u32 = 16;
 const MAX_IO: usize = 1 << 20;
 
 fn page_up(v: u64) -> u64 {
@@ -39,14 +45,28 @@ impl Kernel {
     // --- paths ---------------------------------------------------------------
 
     pub fn walk(&self, t: &Task, at: Option<InodeRef>, path: &[u8], follow: bool) -> Res<Found> {
+        self.walk_limited(t, at, path, follow, 0)
+    }
+
+    /// `limits` are the RESOLVE flags of openat2.
+    fn walk_limited(&self, t: &Task, at: Option<InodeRef>, path: &[u8], follow: bool, limits: u32) -> Res<Found> {
         if path.is_empty() {
             return Err(ENOENT.into());
         }
         if path.len() > 4096 {
             return Err(ENAMETOOLONG.into());
         }
-        let root = t.fs.borrow().root.clone();
-        let mut dir = if path[0] == b'/' { root.clone() } else { at.unwrap_or_else(|| t.fs.borrow().cwd.clone()) };
+        let mut root = t.fs.borrow().root.clone();
+        let at = at.unwrap_or_else(|| t.fs.borrow().cwd.clone());
+        let beneath = limits & RESOLVE_BENEATH != 0;
+        if beneath && path[0] == b'/' {
+            return Err(EXDEV.into());
+        }
+        if limits & RESOLVE_IN_ROOT != 0 {
+            root = at.clone();
+        }
+        let start = at.clone();
+        let mut dir = if path[0] == b'/' { root.clone() } else { at };
         let mut rest: Vec<Vec<u8>> = path.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev().map(|p| p.to_vec()).collect();
         let slash = path.ends_with(b"/");
         let mut links = 0;
@@ -61,6 +81,9 @@ impl Kernel {
             let node = match &name[..] {
                 b"." => Some(dir.clone()),
                 b".." => {
+                    if beneath && Rc::ptr_eq(&dir, &start) {
+                        return Err(EXDEV.into());
+                    }
                     if Rc::ptr_eq(&dir, &root) {
                         Some(dir.clone())
                     } else if let Kind::Proc(n) = &dir.kind {
@@ -85,7 +108,21 @@ impl Kernel {
                 }
                 return Err(ENOENT.into());
             };
+            let proc = |n: &InodeRef| matches!(n.kind, Kind::Proc(_));
+            if limits & RESOLVE_NO_XDEV != 0 && proc(&node) != proc(&dir) {
+                return Err(EXDEV.into());
+            }
             let want = !last || follow || slash;
+            if limits != 0 && want {
+                let magic = matches!(node.kind, Kind::Proc(ProcNode::Fd(..)));
+                let link = magic || node.mode.get() & S_IFMT == S_IFLNK;
+                if link && limits & RESOLVE_NO_SYMLINKS != 0 || magic && limits & RESOLVE_NO_MAGICLINKS != 0 {
+                    return Err(ELOOP.into());
+                }
+                if magic && limits & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0 {
+                    return Err(EXDEV.into());
+                }
+            }
             let target = match &node.kind {
                 Kind::Symlink(s) if want => Some(s.clone()),
                 Kind::Proc(ProcNode::Fd(p, fd)) if want => {
@@ -109,6 +146,9 @@ impl Kernel {
                     return Err(ELOOP.into());
                 }
                 if s.first() == Some(&b'/') {
+                    if beneath {
+                        return Err(EXDEV.into());
+                    }
                     dir = root.clone();
                 }
                 rest.extend(s.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev().map(|p| p.to_vec()));
@@ -399,13 +439,33 @@ impl Kernel {
                 }
                 Ok(0)
             }
-            56 => self.openat(t, a[0], a[1], a[2] as u32, a[3] as u32),
+            56 => self.openat(t, a[0], a[1], a[2] as u32, a[3] as u32, 0),
+            // openat2
             437 => {
-                let (fl, mode) = (mm.r64(a[2])?, mm.r64(a[2] + 8)?);
-                if mm.r64(a[2] + 16)? != 0 {
-                    return Err(ENOSYS.into());
+                let mut how = [0u8; 24];
+                if a[3] < 24 {
+                    return Err(EINVAL.into());
                 }
-                self.openat(t, a[0], a[1], fl as u32, mode as u32)
+                t.mm.get().read(a[2], &mut how)?;
+                // Newer fields must not be in use.
+                for i in 24..a[3].min(4096) {
+                    let mut b = [0];
+                    t.mm.get().read(a[2] + i, &mut b)?;
+                    if b != [0] {
+                        return Err(E2BIG.into());
+                    }
+                }
+                let v = |i: usize| u64::from_le_bytes(how[i..i + 8].try_into().unwrap());
+                let (flags, mode, limits) = (v(0), v(8), v(16));
+                let creates = flags as u32 & O_CREAT != 0 || flags as u32 & O_TMPFILE == O_TMPFILE;
+                if flags >> 32 != 0 || mode & !0o7777 != 0 || mode != 0 && !creates || limits & !0x3f != 0 || limits & 0x18 == 0x18 {
+                    return Err(EINVAL.into());
+                }
+                // Nothing is ever cached in the sense of this flag.
+                if limits & 0x20 != 0 {
+                    return Err(EAGAIN.into());
+                }
+                self.openat(t, a[0], a[1], flags as u32, mode as u32, limits as u32)
             }
             57 => {
                 let f = t.files.borrow_mut().fds.get_mut(a[0] as u32 as usize).and_then(|f| f.take()).ok_or(EBADF)?;
@@ -1332,20 +1392,21 @@ impl Kernel {
 
     // --- open, read, write -----------------------------------------------------------
 
-    fn openat(&mut self, t: &mut Task, dfd: u64, path: u64, flags: u32, mode: u32) -> Res<i64> {
+    fn openat(&mut self, t: &mut Task, dfd: u64, path: u64, flags: u32, mode: u32, limits: u32) -> Res<i64> {
         let p = t.mm.get().cstr(path)?;
-        let d = self.dirfd(t, dfd as i32, &p)?;
+        // With limits, it matters where an absolute path starts.
+        let d = self.dirfd(t, dfd as i32, if limits != 0 { b"." } else { &p })?;
         let cloexec = flags & O_CLOEXEC != 0;
         let fl = flags & !(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC);
         if flags & O_TMPFILE == O_TMPFILE {
-            self.walk(t, d, &p, true)?.node()?;
+            self.walk_limited(t, d, &p, true, limits)?.node()?;
             let n = Inode::file(mode & !t.fs.borrow().umask);
             n.nlink.set(0);
             let f = File::new(FileKind::Inode(n), fl & !O_DIRECTORY, b"/tmp/#deleted");
             return Ok(t.files.borrow_mut().add(f, 0, cloexec)? as i64);
         }
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
-        let mut r = self.walk(t, d.clone(), &p, follow)?;
+        let mut r = self.walk_limited(t, d.clone(), &p, follow, limits)?;
         if r.node.is_none() {
             if flags & O_CREAT == 0 {
                 return Err(ENOENT.into());

@@ -134,7 +134,7 @@ async function start() {
     module: await WebAssembly.compileStreaming(get('wasmos.wasm')),
     load: async (name) => (await get(`image/${name}.gz`)).arrayBuffer(),
     // Browsers take long to compile; short commands are faster without.
-    jit: 20000,
+    jit: 40000,
     connect: (c) => {
       if (proxy.url) return tcpOver(proxy, c);
       setTimeout(c.onclose);
@@ -145,6 +145,11 @@ async function start() {
   await run(mine ? { ...m.snapshot, shell: m.shell } : m);
   fresh = !mine;
   post('status', { text: mine ? 'Restored the saved machine' : `Started in ${Math.round(performance.now() - began)} ms` });
+  // The machine can be used meanwhile.
+  void WebAssembly.compileStreaming(get('code.wasm')).then((code) => {
+    options.code = code;
+    vm.addCode(code);
+  }, () => {});
   void prefetch(get, next);
   setInterval(() => post('stats', vm.stats()), 2000);
 }

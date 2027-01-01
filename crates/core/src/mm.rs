@@ -2,6 +2,7 @@
 
 use crate::frames::{pool, FrameId, PAGE, ZERO};
 use crate::fs::{InodeRef, PageErr};
+use crate::jit::jit;
 use crate::insn::{decode, fuse, CodePage, Insn, Op, PAGE_END, SLOTS, UNDECODED};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -519,7 +520,7 @@ impl Mm {
         let raw = p.ptr(f) as *const u8;
         let m = p.meta(f);
         if m.code.is_none() {
-            let mut c = Box::new(CodePage { slots: [UNDECODED; SLOTS + 2], raw, jit: Default::default(), pinned: false });
+            let mut c = Box::new(CodePage { slots: [UNDECODED; SLOTS + 2], raw, hash: hash(raw), jit: Default::default(), pinned: false });
             c.slots[SLOTS] = PAGE_END;
             c.slots[SLOTS + 1] = PAGE_END;
             m.code = Some(c);
@@ -527,7 +528,9 @@ impl Mm {
             // Later writes must take the slow path to drop the decoded code.
             self.tlb_w.fill(EMPTY);
         }
-        let base = p.meta(f).code.as_ref().unwrap().slots.as_ptr();
+        let page = p.meta(f).code.as_mut().unwrap();
+        jit().enter(page);
+        let base = page.slots.as_ptr();
         let tag = va & !PM;
         self.ctlb[((va >> 12) & CTLB_MASK) as usize] = CTlbEntry { tag, base };
         Ok(base)
@@ -542,6 +545,17 @@ impl Mm {
         self.read(va + 2, &mut b)?;
         Ok(decode(lo | (u16::from_le_bytes(b) as u32) << 16, None))
     }
+}
+
+/// Of the contents of a page.
+fn hash(raw: *const u8) -> u64 {
+    let mut h = [1u64, 2, 3, 4];
+    for i in 0..PAGE / 8 {
+        // SAFETY: a frame has that many bytes and is aligned.
+        let v = unsafe { (raw as *const u64).add(i).read() };
+        h[i & 3] = (h[i & 3] ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+    }
+    h.iter().fold(0, |a, v| (a ^ v ^ (v >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(27))
 }
 
 /// Decode the slot `i` of a code page in place.
