@@ -1,0 +1,10 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "wasmos",
+  "main": "index.mjs",
+  "compatibility_date": "2026-09-01",
+  // Worker code first for these two paths, static files for the rest.
+  "assets": { "directory": "../dist", "binding": "ASSETS", "run_worker_first": ["/run", "/tcp"] },
+  // Needs the paid plan; the free plan stops after 10 ms of CPU time.
+  "limits": { "cpu_ms": 300000 }
+}

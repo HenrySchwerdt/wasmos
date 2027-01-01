@@ -242,6 +242,9 @@ impl Kernel {
             ("/etc/resolv.conf", "nameserver 10.0.2.3\n"),
             ("/etc/hostname", "wasmos\n"),
             ("/etc/hosts", "127.0.0.1 localhost wasmos\n"),
+            // Translations double the package lists. Everything is in memory
+            // and disposable, so syncing and the sandbox user gain nothing.
+            ("/etc/apt/apt.conf.d/99wasmos", "Acquire::Languages \"none\";\nAPT::Sandbox::User \"root\";\nDPkg::Options { \"--force-unsafe-io\"; };\n"),
             ("/sys/devices/system/cpu/online", "0\n"),
             ("/sys/devices/system/cpu/possible", "0\n"),
         ] {

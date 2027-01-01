@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wasmos: Ubuntu in your browser</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<style>
+  :root { color-scheme: dark; --bg: #16130f; --bar: #221d17; --line: #3a3229; --text: #ece4d8; --dim: #a89a87; --accent: #f0743e; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 14px; background: var(--bar); border-bottom: 1px solid var(--line); }
+  h1 { font-size: 15px; margin: 0; }
+  #status { flex: 1; min-width: 12ch; color: var(--dim); font-variant-numeric: tabular-nums; }
+  button, input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 11px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #terminal { flex: 1; min-height: 0; padding: 8px 0 0 10px; }
+  dialog { background: var(--bar); color: var(--text); border: 1px solid var(--line); border-radius: 10px; max-width: 30rem; }
+  dialog::backdrop { background: #0009; }
+  dialog h2 { font-size: 16px; margin: 0 0 8px; }
+  dialog p { color: var(--dim); }
+  label { display: block; margin: 12px 0; }
+  label input { display: block; width: 100%; margin-top: 4px; }
+  .row { display: flex; justify-content: flex-end; gap: 8px; }
+</style>
+<header>
+  <h1>Ubuntu 26.04</h1>
+  <span id="status" role="status">Loading</span>
+  <button id="upload">Upload file</button>
+  <button id="network">Network</button>
+  <button id="save">Save</button>
+  <button id="reset">Reset</button>
+  <input id="file" type="file" multiple hidden>
+</header>
+<main id="terminal"></main>
+<dialog id="dialog">
+  <form method="dialog">
+    <h2>Network</h2>
+    <p>Browsers cannot open TCP connections. To use apt, curl or git, deploy the
+      wasmos Cloudflare Worker and enter its address and token. They are stored in this browser only.</p>
+    <label>Worker address <input id="proxy" type="url" placeholder="https://wasmos.example.workers.dev"></label>
+    <label>Token <input id="token" type="password" autocomplete="off"></label>
+    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button value="ok">Use</button></div>
+  </form>
+</dialog>
+<script type="module" src="app.mjs"></script>
+</html>

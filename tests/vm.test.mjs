@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createVM, nodeOptions } from '../host/node.mjs';
+import { VM } from '../host/vm.mjs';
+
+const run = async (cmd, options) => (await createVM()).exec(cmd, options);
+
+test('shell, pipes and Ubuntu tools', async () => {
+  const r = await run('. /etc/os-release; echo $VERSION_ID; seq 5 | sort -r | tr "\\n" " "; dpkg --print-architecture');
+  assert.deepEqual([r.code, r.stdout, r.stderr], [0, '26.04\n5 4 3 2 1 riscv64\n', '']);
+});
+test('exit code, stderr, stdin and environment', async () => {
+  const r = await run('cat; echo $X >&2; exit 7', { stdin: 'hi', env: { X: 'err' } });
+  assert.deepEqual([r.code, r.stdout, r.stderr], [7, 'hi', 'err\n']);
+});
+test('files in and out', async () => {
+  const vm = await createVM();
+  vm.writeFile('/tmp/in', 'abc');
+  const r = await vm.exec('sha256sum < /tmp/in > /tmp/out');
+  assert.equal(r.code, 0);
+  const out = new TextDecoder().decode(await vm.readFile('/tmp/out'));
+  assert.equal(out, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n');
+});
+test('timeout kills the command', async () => {
+  const r = await run('sleep 60', { timeout: 300 });
+  assert.equal(r.timedOut, true);
+});
+test('terminal and job control', async () => {
+  const vm = await createVM();
+  const p = vm.spawn(['/bin/bash', '--norc'], { tty: { rows: 24, cols: 80 } });
+  let out = '';
+  p.onoutput = (d) => (out += new TextDecoder().decode(d));
+  const until = async (s) => {
+    const end = Date.now() + 10000;
+    while (!out.includes(s)) {
+      if (Date.now() > end) assert.fail(`no ${JSON.stringify(s)} in ${JSON.stringify(out)}`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  p.write('stty size; sleep 100\n');
+  await until('24 80');
+  await new Promise((r) => setTimeout(r, 200));
+  p.write('\x03');
+  p.write('echo code=$?\n');
+  await until('code=130');
+  p.write('exit 3\n');
+  assert.equal(await p.exit, 3);
+});
+test('a snapshot carries running programs', async () => {
+  const vm = await createVM();
+  const p = vm.spawn(['/bin/bash', '-c', 'x=42; read y; echo $x$y']);
+  await new Promise((r) => setTimeout(r, 500));
+  const snapshot = await vm.snapshot();
+  const answers = await Promise.all(
+    ['a', 'b'].map(async (word) => {
+      const copy = await VM.restore(nodeOptions(), snapshot);
+      const q = copy.processes.get(p.pid);
+      let out = '';
+      q.onoutput = (d) => (out += new TextDecoder().decode(d));
+      q.write(`${word}\n`);
+      assert.equal(await q.exit, 0);
+      return out;
+    }),
+  );
+  assert.deepEqual(answers, ['42a\n', '42b\n']);
+});

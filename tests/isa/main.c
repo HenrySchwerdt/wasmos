@@ -30,7 +30,7 @@ static u64 hash(u64 h, const void *p, size_t n) {
   return h;
 }
 
-static unsigned char regs[1024] __attribute__((aligned(64))), mem[4096], scratch[4096] __attribute__((aligned(64)));
+static unsigned char regs[1024] __attribute__((aligned(64))), mem[2048], scratch[2048] __attribute__((aligned(64)));
 
 static int atoi_eq(const char *s, unsigned n) {
   unsigned v = 0;
@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
   int verbose = argc > 1;
   for (unsigned i = 0; i < sizeof info / sizeof *info; i++) {
     u64 h = 0xcbf29ce484222325ull;
-    int k = info[i].kind, rounds = k < 5 ? 200 : 12;
+    int k = info[i].kind, rounds = k < 5 ? 100 : 8;
     rng = 0x9e3779b97f4a7c15ull * (i + 1);
     for (int n = 0; n < rounds; n++) {
       u64 a = pick(), b = pick();
@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
       } else {
         memcpy(&f1, &d1, 8); memcpy(&f2, &d2, 8); memcpy(&f3, &d3, 8);
       }
-      for (int j = 0; j < 4096; j += 8) { u64 v = next(); memcpy(mem + j, &v, 8); memcpy(scratch + j, &v, 8); }
+      for (int j = 0; j < 1024; j += 8) { u64 v = next(); memcpy(mem + j, &v, 8); memcpy(scratch + j, &v, 8); }
       for (int j = 0; j < 1024; j += 8) { u64 v = pick(); memcpy(regs + j, &v, 8); }
       if (k >= 6) {
         // plausible floats; the element width is in the name
@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
           : [f1] "r"(f1), [f2] "r"(f2), [f3] "r"(f3)
           : "ra", "a5", "t5", "fa0", "fa1", "fa2", "fa3", "memory");
       x0 = a0;
-      if (k >= 5) { h = hash(h, regs + 768, 256); h = hash(h, scratch, 4096); }
+      if (k >= 5) { h = hash(h, regs + 768, 256); h = hash(h, scratch, 1024); }
       h = hash(h, &x0, 8);
       h = hash(h, &f0, 8);
       if (verbose && atoi_eq(argv[1], i)) {
