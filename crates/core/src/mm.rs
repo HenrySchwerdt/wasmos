@@ -6,9 +6,9 @@ use crate::insn::{decode, fuse, CodePage, Insn, Op, PAGE_END, SLOTS, UNDECODED};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
-pub const TLB_SIZE: usize = 512;
+pub const TLB_SIZE: usize = 2048;
 pub const TLB_MASK: u64 = TLB_SIZE as u64 - 1;
-pub const CTLB_SIZE: usize = 128;
+pub const CTLB_SIZE: usize = 1024;
 pub const CTLB_MASK: u64 = CTLB_SIZE as u64 - 1;
 const PM: u64 = PAGE as u64 - 1;
 /// Top of user space with Sv39.
@@ -70,6 +70,8 @@ struct Pte {
     frame: FrameId,
     /// May be written without a copy.
     w: bool,
+    /// The mapping allows reads.
+    r: bool,
 }
 
 #[derive(Clone)]
@@ -81,26 +83,30 @@ pub struct Vma {
     pub name: &'static str,
 }
 
+/// Compiled code finds the TLBs at fixed offsets.
 pub struct Mm {
-    pub tlb_r: Box<[TlbEntry; TLB_SIZE]>,
-    pub tlb_w: Box<[TlbEntry; TLB_SIZE]>,
-    pub ctlb: Box<[CTlbEntry; CTLB_SIZE]>,
+    pub tlb_r: [TlbEntry; TLB_SIZE],
+    pub tlb_w: [TlbEntry; TLB_SIZE],
+    pub ctlb: [CTlbEntry; CTLB_SIZE],
     pt: HashMap<u64, Pte, BuildHasherDefault<VpnHash>>,
     pub vmas: BTreeMap<u64, Vma>,
     pub brk_start: u64,
     pub brk: u64,
+    /// A page got a new frame; compiled code must not use old translations.
+    pub stale: bool,
 }
 
 impl Mm {
     pub fn new() -> Mm {
         Mm {
-            tlb_r: Box::new([EMPTY; TLB_SIZE]),
-            tlb_w: Box::new([EMPTY; TLB_SIZE]),
-            ctlb: Box::new([CEMPTY; CTLB_SIZE]),
+            tlb_r: [EMPTY; TLB_SIZE],
+            tlb_w: [EMPTY; TLB_SIZE],
+            ctlb: [CEMPTY; CTLB_SIZE],
             pt: HashMap::default(),
             vmas: BTreeMap::new(),
             brk_start: 0,
             brk: 0,
+            stale: false,
         }
     }
 
@@ -108,6 +114,15 @@ impl Mm {
         self.tlb_r.fill(EMPTY);
         self.tlb_w.fill(EMPTY);
         self.ctlb.fill(CEMPTY);
+    }
+
+    fn flush_range(&mut self, start: u64, end: u64) {
+        if (end - start) >> 12 > 128 {
+            return self.flush_tlb();
+        }
+        for va in (start..end).step_by(PAGE) {
+            self.flush_page(va);
+        }
     }
 
     /// Copy-on-write duplicate for fork.
@@ -174,7 +189,7 @@ impl Mm {
                 !gone
             });
         }
-        self.flush_tlb();
+        self.flush_range(start, end);
     }
 
     pub fn unmap(&mut self, start: u64, end: u64) {
@@ -232,12 +247,26 @@ impl Mm {
         let mut at = start;
         for (s, v) in self.vmas.range_mut(start..end) {
             if *s != at {
-                return false;
+                break;
             }
             v.prot = prot;
             at = v.end;
         }
-        self.flush_tlb();
+        let (s, e) = (start >> 12, at.min(end) >> 12);
+        if (e - s) as usize <= self.pt.len() {
+            for vpn in s..e {
+                if let Some(pte) = self.pt.get_mut(&vpn) {
+                    pte.r = prot & 7 != 0;
+                }
+            }
+        } else {
+            for (vpn, pte) in self.pt.iter_mut() {
+                if (s..e).contains(vpn) {
+                    pte.r = prot & 7 != 0;
+                }
+            }
+        }
+        self.flush_range(start, end);
         at >= end
     }
 
@@ -266,6 +295,11 @@ impl Mm {
     fn fault(&mut self, va: u64, need: u32) -> Result<FrameId, Trap> {
         let vpn = va >> 12;
         let write = need == PROT_WRITE;
+        if need == PROT_READ {
+            if let Some(pte) = self.pt.get(&vpn).filter(|p| p.r) {
+                return Ok(pte.frame);
+            }
+        }
         let Some((start, vma)) = self.vma_at(va) else { return Err(Trap::Segv(va)) };
         // Readable, executable and writable imply readable, like on hardware
         // without execute-only pages.
@@ -290,13 +324,15 @@ impl Mm {
             if !shared {
                 let n = if pte.frame == ZERO { p.alloc_zeroed() } else { p.alloc_copy(pte.frame) };
                 p.dec(pte.frame);
-                self.pt.insert(vpn, Pte { frame: n, w: true });
+                self.pt.insert(vpn, Pte { frame: n, w: true, r: true });
                 self.flush_page(va);
+                self.stale = true;
                 return Ok(n);
             }
             // Shared and not writable yet: fall through to get the file page.
             self.pt.remove(&vpn);
             p.dec(pte.frame);
+            self.stale = true;
         }
         let pte = match &file {
             Some((ino, off)) => {
@@ -308,7 +344,7 @@ impl Mm {
                         Err(PageErr::Eof) => return Err(Trap::Bus(va)),
                     };
                     p.inc(f);
-                    Pte { frame: f, w: can_write }
+                    Pte { frame: f, w: can_write, r: true }
                 } else {
                     let f = match ino.page_for_read(idx as usize) {
                         Ok(f) => f,
@@ -316,17 +352,17 @@ impl Mm {
                         Err(PageErr::Eof) => return Err(Trap::Bus(va)),
                     };
                     if write {
-                        Pte { frame: p.alloc_copy(f), w: true }
+                        Pte { frame: p.alloc_copy(f), w: true, r: true }
                     } else {
                         p.inc(f);
-                        Pte { frame: f, w: false }
+                        Pte { frame: f, w: false, r: true }
                     }
                 }
             }
-            None if write || shared => Pte { frame: p.alloc_zeroed(), w: true },
+            None if write || shared => Pte { frame: p.alloc_zeroed(), w: true, r: true },
             None => {
                 p.inc(ZERO);
-                Pte { frame: ZERO, w: false }
+                Pte { frame: ZERO, w: false, r: true }
             }
         };
         self.pt.insert(vpn, pte);
@@ -466,7 +502,7 @@ impl Mm {
         let raw = p.ptr(f) as *const u8;
         let m = p.meta(f);
         if m.code.is_none() {
-            let mut c = Box::new(CodePage { slots: [UNDECODED; SLOTS + 2], raw });
+            let mut c = Box::new(CodePage { slots: [UNDECODED; SLOTS + 2], raw, jit: Default::default() });
             c.slots[SLOTS] = PAGE_END;
             c.slots[SLOTS + 1] = PAGE_END;
             m.code = Some(c);

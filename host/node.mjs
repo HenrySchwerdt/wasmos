@@ -68,7 +68,7 @@ async function main() {
     args.push('/bin/bash', '-l');
     tty = process.stdin.isTTY;
   }
-  const vm = await createVM();
+  const vm = await createVM(process.env.WASMOS_JIT ? { jit: Number(process.env.WASMOS_JIT), strict: true } : {});
   for (const [guest, host] of puts) vm.writeFile(guest, readFileSync(host), 0o755);
   const size = () => ({ rows: process.stdout.rows || 24, cols: process.stdout.columns || 80 });
   const p = vm.spawn(args, { tty: tty ? size() : undefined });

@@ -12,7 +12,7 @@ type R = Result<(), Trap>;
 const ILL: R = Err(Trap::Ill);
 
 /// log2(element bytes), log2(lmul) of a vtype, None if unsupported.
-fn vtype(v: u64) -> Option<(u32, i32)> {
+pub(crate) fn vtype(v: u64) -> Option<(u32, i32)> {
     let lmul = ((v & 7) as i32) << 29 >> 29;
     let sew = (v >> 3 & 7) as u32;
     if v >> 8 != 0 || lmul == -4 || sew > 3 || (lmul < 0 && sew as i32 > 3 + lmul) {
@@ -21,7 +21,7 @@ fn vtype(v: u64) -> Option<(u32, i32)> {
     Some((sew, lmul))
 }
 
-fn vlmax(sew: u32, lmul: i32) -> u64 {
+pub(crate) fn vlmax(sew: u32, lmul: i32) -> u64 {
     let n = (VLENB as u64) >> sew;
     if lmul >= 0 { n << lmul } else { n >> -lmul }
 }

@@ -14,6 +14,14 @@ pub struct Insn {
     pub imm: i32,
 }
 
+impl Insn {
+    /// A load or store that compiled code does itself.
+    pub fn is_memory(&self) -> bool {
+        use Op::*;
+        matches!(self.op, Lb | Lh | Lw | Ld | Lbu | Lhu | Lwu | Sb | Sh | Sw | Sd | Flw | Fld | Fsw | Fsd | LdPcRel)
+    }
+}
+
 pub const SLOTS: usize = 2048;
 
 #[repr(C)]
@@ -22,6 +30,7 @@ pub struct CodePage {
     pub slots: [Insn; SLOTS + 2],
     /// Host address of the frame that holds the raw code.
     pub raw: *const u8,
+    pub jit: crate::jit::PageJit,
 }
 
 // The length of the instruction (as a byte offset in the slot table: 8 or 16)
@@ -68,6 +77,8 @@ pub enum Op {
     AddiBne,
     /// slli rd, rs1, rs2 ; srli rd, rd, imm
     SlliSrli,
+    /// Entry of a compiled region, imm = index in the function table.
+    Jit,
 }
 
 const L2: u8 = 8;

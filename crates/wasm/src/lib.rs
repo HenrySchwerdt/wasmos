@@ -16,6 +16,7 @@ extern "C" {
     fn net_connect(id: u32, ptr: *const u8, len: usize, port: u32);
     fn net_send(id: u32, ptr: *const u8, len: usize);
     fn net_close(id: u32, close: u32);
+    fn jit(ptr: *const u8, len: usize, table: u32) -> u32;
 }
 
 struct Js;
@@ -181,13 +182,16 @@ pub extern "C" fn out_ptr() -> *const u8 {
     OUT.with(|o| o.borrow().as_ptr())
 }
 
-/// 0: system calls, 1: frames in use, 2: processes, 3: image chunks loaded
+/// 0: system calls, 1: frames in use, 2: processes, 3: image chunks loaded,
+/// 4: compiled regions, 5: compiled modules
 #[no_mangle]
 pub extern "C" fn stat(what: u32) -> f64 {
     with(|k| match what {
         0 => k.syscalls as f64,
         1 => wasmos_core::frames::pool().used() as f64,
         2 => k.procs.len() as f64,
+        4 => wasmos_core::jit::jit().regions as f64,
+        5 => wasmos_core::jit::jit().modules as f64,
         _ => image().loaded as f64,
     })
 }
@@ -197,3 +201,33 @@ pub extern "C" fn evict() -> usize {
     image().evict()
 }
 
+
+// --- compiler ------------------------------------------------------------------
+
+/// Compile hot code from now on. `table` is the current size of the function
+/// table. Also call this after a snapshot was restored; `threshold` 0 turns
+/// the compiler off.
+#[no_mangle]
+pub extern "C" fn jit_enable(threshold: u32, tail_calls: u32, fma: u32, table: u32) {
+    let install: wasmos_core::jit::Install = |code, table| unsafe { jit(code.as_ptr(), code.len(), table) != 0 };
+    wasmos_core::jit::jit().enable((threshold > 0).then_some(install), tail_calls != 0, fma != 0, threshold as u16, table)
+}
+use wasmos_core::{interp::Cpu, mm::Mm};
+/// # Safety
+/// Only for compiled code.
+#[no_mangle]
+pub unsafe extern "C" fn jit_fill(mm: *mut Mm, va: u64, last: u64, write: u32) -> usize {
+    wasmos_core::jit::rt_fill(mm, va, last, write)
+}
+/// # Safety
+/// Only for compiled code.
+#[no_mangle]
+pub unsafe extern "C" fn jit_slow(cpu: *mut Cpu, mm: *mut Mm, w: u32, op: u32) -> u32 {
+    wasmos_core::jit::rt_slow(cpu, mm, w, op)
+}
+/// # Safety
+/// Only for compiled code.
+#[no_mangle]
+pub unsafe extern "C" fn jit_code(mm: *mut Mm, va: u64) -> usize {
+    wasmos_core::jit::rt_code(mm, va)
+}

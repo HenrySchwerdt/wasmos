@@ -45,6 +45,8 @@ const MB = 1 << 20;
 const options = (env) => ({
   module,
   connect: tcp,
+  // Workers must not compile code at run time.
+  jit: 0,
   // An isolate has 128 MB in total.
   memoryLimit: 48 * MB,
   // The clock stands still while code runs, so count turns instead.

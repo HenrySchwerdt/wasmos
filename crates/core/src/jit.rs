@@ -1,0 +1,2233 @@
+//! Just-in-time compiler: hot guest code to WebAssembly.
+//!
+//! The unit is a region: what has been executed so far and is reachable from
+//! one entry point by direct jumps and calls, over a few pages. Guest registers
+//! are wasm locals while a region runs. Compiled code hangs off the decoded
+//! page like the slots do, so processes share it and it dies with the page: the
+//! slot of the entry point is replaced by `Op::Jit`, which holds the function's
+//! table index. Another process may have something else in the neighbouring
+//! pages, so a region checks each of them when it first gets there.
+//!
+//! The control-flow graph is turned into wasm blocks and loops by walking the
+//! dominator tree (Ramsey, "Beyond Relooper"). Edges that would make it
+//! irreducible leave the region instead.
+
+use crate::frames::{pool, PAGE};
+use crate::insn::{decode, CodePage, Insn, Op, SLOTS};
+use crate::interp::Cpu;
+use crate::mm::{CTlbEntry, Mm, TlbEntry, Trap, CTLB_MASK, TLB_MASK};
+use crate::{fp, vector};
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::{offset_of, size_of};
+
+/// Instructions per region.
+const MAX_INSNS: usize = 300;
+const MAX_PAGES: usize = 12;
+/// Pages that loops remember, by base register.
+const MAX_SPOTS: usize = 12;
+/// Known return points that a `ret` compares with.
+const MAX_SITES: usize = 8;
+pub const HEAT: usize = 1 << 13;
+const TARGETS: usize = 1 << 11;
+/// Regions per module; more per module means less overhead.
+const BATCH: usize = 24;
+/// Marks a slot that is queued or cannot be compiled.
+const NO_FUNC: u32 = u32::MAX;
+
+/// Installs a module: its bytes and the table size that it needs.
+pub type Install = fn(&[u8], u32) -> bool;
+
+struct Queued {
+    page: u64,
+    slot: u16,
+    /// Other pages that the code was made from.
+    deps: Vec<u64>,
+    index: u32,
+    code: Vec<u8>,
+}
+
+pub struct Jit {
+    install: Option<Install>,
+    threshold: u16,
+    tail: bool,
+    /// relaxed_madd is a fused multiply-add here
+    fma: bool,
+    pub heat: [u16; HEAT],
+    /// Where indirect jumps went last: slot address, target.
+    targets: [(usize, u64); TARGETS],
+    queue: Vec<Queued>,
+    pages: BTreeMap<u64, *mut CodePage>,
+    next_page: u64,
+    next_index: u32,
+    free: Vec<u32>,
+    trap: Option<Trap>,
+    pub regions: u32,
+    pub modules: u32,
+}
+
+static mut FLAG: u32 = 0;
+static mut JIT: Jit = Jit {
+    install: None,
+    threshold: 0,
+    tail: false,
+    fma: false,
+    heat: [0; HEAT],
+    targets: [(0, 0); TARGETS],
+    queue: Vec::new(),
+    pages: BTreeMap::new(),
+    next_page: 1,
+    next_index: 0,
+    free: Vec::new(),
+    trap: None,
+    regions: 0,
+    modules: 0,
+};
+
+#[inline(always)]
+pub fn jit() -> &'static mut Jit {
+    // SAFETY: the VM never runs on more than one thread.
+    unsafe { &mut *core::ptr::addr_of_mut!(JIT) }
+}
+
+/// What a code page remembers about its compiled regions.
+#[derive(Default)]
+pub struct PageJit {
+    id: u64,
+    /// slot -> original instruction, table index
+    entries: BTreeMap<u16, (Insn, u32)>,
+    /// Regions of other pages (id, slot) that contain code of this one.
+    users: Vec<(u64, u16)>,
+}
+
+impl Drop for PageJit {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            let j = jit();
+            j.pages.remove(&self.id);
+            j.free.extend(self.entries.values().map(|e| e.1).filter(|i| *i != NO_FUNC));
+            for (id, slot) in &self.users {
+                let Some(p) = j.pages.get(id) else { continue };
+                // SAFETY: pages in the map are alive.
+                let p = unsafe { &mut **p };
+                if let Some((insn, f)) = p.jit.entries.remove(slot) {
+                    if f != NO_FUNC {
+                        p.slots[*slot as usize] = insn;
+                        j.free.push(f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+type Region = extern "C" fn(*mut Cpu, i32, u64, *mut Mm) -> i32;
+
+impl Jit {
+    #[inline(always)]
+    pub fn enabled(&self) -> bool {
+        self.install.is_some()
+    }
+
+    /// Start with an empty function table that begins at `table`. Also forgets
+    /// all compiled code, so it makes a restored snapshot usable.
+    pub fn enable(&mut self, install: Option<Install>, tail: bool, fma: bool, threshold: u16, table: u32) {
+        for (_, p) in std::mem::take(&mut self.pages) {
+            // SAFETY: `PageJit::drop` removes pages that are gone.
+            let p = unsafe { &mut *p };
+            for (s, (insn, f)) in std::mem::take(&mut p.jit.entries) {
+                if f != NO_FUNC {
+                    p.slots[s as usize] = insn;
+                }
+            }
+            p.jit.id = 0;
+            p.jit.users.clear();
+        }
+        self.queue.clear();
+        self.free.clear();
+        self.next_index = table;
+        self.install = install;
+        self.tail = tail;
+        self.fma = fma;
+        self.threshold = threshold.max(1);
+    }
+
+    #[inline(always)]
+    pub fn jumped(&mut self, from: *const Insn, to: u64) {
+        self.targets[(from as usize >> 3) & (TARGETS - 1)] = (from as usize, to);
+    }
+
+    /// Count an arrival at a jump target.
+    #[inline(always)]
+    pub fn touch(&mut self, mm: &mut Mm, pva: u64, base: *const Insn, ip: *const Insn) {
+        let h = &mut self.heat[(ip as usize >> 3) & (HEAT - 1)];
+        *h += 1;
+        if *h >= self.threshold {
+            *h = 0;
+            self.request(mm, pva, base, ip);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn request(&mut self, mm: &mut Mm, pva: u64, base: *const Insn, ip: *const Insn) {
+        let slot = (ip as usize - base as usize) / 8;
+        if slot >= SLOTS {
+            return;
+        }
+        // SAFETY: `base` is the slot table at the start of a live page.
+        let page = unsafe { &mut *(base as *mut CodePage) };
+        if page.slots[slot].op == Op::Undecoded || page.jit.entries.contains_key(&(slot as u16)) {
+            return;
+        }
+        let result = Compiler::compile(mm, pva, page, slot, self.tail, self.fma);
+        let id = self.id(page);
+        page.jit.entries.insert(slot as u16, (page.slots[slot], NO_FUNC));
+        if let Some((code, pages)) = result {
+            let mut deps = Vec::new();
+            for p in pages {
+                let p = unsafe { &mut *p };
+                deps.push(self.id(p));
+                p.jit.users.push((id, slot as u16));
+            }
+            let index = self.free.pop().unwrap_or_else(|| {
+                self.next_index += 1;
+                self.next_index - 1
+            });
+            self.queue.push(Queued { page: id, slot: slot as u16, deps, index, code });
+            if self.queue.len() >= BATCH || self.threshold == 1 {
+                self.flush();
+            }
+        }
+    }
+
+    fn id(&mut self, page: &mut CodePage) -> u64 {
+        if page.jit.id == 0 {
+            page.jit.id = self.next_page;
+            self.next_page += 1;
+            self.pages.insert(page.jit.id, page);
+        }
+        page.jit.id
+    }
+
+    /// Hand the queued regions to the host.
+    pub fn flush(&mut self) {
+        let mut q = std::mem::take(&mut self.queue);
+        q.retain(|q| {
+            let live = std::iter::once(&q.page).chain(&q.deps).all(|p| self.pages.contains_key(p));
+            if !live {
+                self.free.push(q.index);
+            }
+            live
+        });
+        let Some(install) = self.install else { return };
+        if q.is_empty() {
+            return;
+        }
+        let module = module(&q, self.tail);
+        if !install(&module, self.next_index) {
+            self.install = None;
+            return;
+        }
+        self.modules += 1;
+        for q in q {
+            self.regions += 1;
+            let p = unsafe { &mut *self.pages[&q.page] };
+            p.jit.entries.get_mut(&q.slot).unwrap().1 = q.index;
+            p.slots[q.slot as usize] = Insn { op: Op::Jit, rd: 0, rs1: 0, rs2: 0, imm: q.index as i32 };
+        }
+    }
+
+    /// What was at the slot of a region before it was compiled.
+    ///
+    /// # Safety
+    /// `base` must be the table of a live page.
+    pub unsafe fn original(base: *const Insn, slot: usize) -> Insn {
+        let page = &*(base as *const CodePage);
+        page.jit.entries[&(slot as u16)].0
+    }
+
+    #[inline(always)]
+    pub fn take_trap(&mut self) -> Option<Trap> {
+        unsafe {
+            if FLAG == 0 {
+                return None;
+            }
+            FLAG = 0;
+        }
+        self.trap.take()
+    }
+}
+
+/// Call a compiled region. Returns the remaining budget; `cpu.pc` is set.
+///
+/// # Safety
+/// `index` must come from a live `Op::Jit` slot.
+#[inline(always)]
+pub unsafe fn call(index: i32, cpu: *mut Cpu, budget: i32, page: u64, mm: *mut Mm) -> i32 {
+    let f: Region = core::mem::transmute(index as usize);
+    f(cpu, budget, page, mm)
+}
+
+// --- what compiled code calls ------------------------------------------------
+
+#[cold]
+fn trapped(t: Trap) {
+    jit().trap = Some(t);
+    unsafe { FLAG = 1 }
+}
+
+/// Host address of a range inside one page, or 0 if that needs more care.
+///
+/// # Safety
+/// Only for compiled code, which passes valid pointers.
+pub unsafe extern "C" fn rt_fill(mm: *mut Mm, va: u64, last: u64, write: u32) -> usize {
+    if (va ^ last) >> 12 != 0 {
+        return 0;
+    }
+    let r = if write != 0 {
+        (*mm).wptr(va)
+    } else {
+        (*mm).rptr(va)
+    };
+    match r {
+        // If something became outdated, the region has to end.
+        Ok(p) if pool().dead_code.is_empty() && !(*mm).stale => p as usize,
+        _ => 0,
+    }
+}
+/// Slot table of the page at `va`, or 0.
+///
+/// # Safety
+/// See `rt_fill`.
+pub unsafe extern "C" fn rt_code(mm: *mut Mm, va: u64) -> usize {
+    let e = (*mm).ctlb[((va >> 12) & CTLB_MASK) as usize];
+    if e.tag == va {
+        return e.base as usize;
+    }
+    (*mm).code_page(va).map_or(0, |b| b as usize)
+}
+/// Instructions without a translation. 0: done, 1: trap, 2: done, but the
+/// running code or translations may be outdated.
+///
+/// # Safety
+/// See `rt_fill`.
+pub unsafe extern "C" fn rt_slow(cpu: *mut Cpu, mm: *mut Mm, w: u32, op: u32) -> u32 {
+    let (cpu, mm) = (&mut *cpu, &mut *mm);
+    let r = match op {
+        x if x == Op::Fp as u32 => fp::exec(cpu, mm, w),
+        x if x == Op::Amo as u32 => fp::amo(cpu, mm, w),
+        x if x == Op::Csr as u32 => fp::csr(cpu, w),
+        x if x == Op::Cbo as u32 => fp::cbo(cpu, mm, w),
+        x if x == Op::VSet as u32 => vector::vset(cpu, w),
+        x if x == Op::VLoad as u32 => vector::load_store(cpu, mm, w, false),
+        x if x == Op::VStore as u32 => vector::load_store(cpu, mm, w, true),
+        _ => vector::arith(cpu, w),
+    };
+    match r {
+        Ok(()) => 2 * (mm.stale || !pool().dead_code.is_empty()) as u32,
+        Err(t) => {
+            trapped(t);
+            1
+        }
+    }
+}
+
+// --- wasm encoding -----------------------------------------------------------
+
+#[rustfmt::skip]
+mod w {
+    pub const UNREACHABLE: u8 = 0x00; pub const BLOCK: u8 = 0x02; pub const LOOP: u8 = 0x03; pub const IF: u8 = 0x04; pub const ELSE: u8 = 0x05;
+    pub const END: u8 = 0x0b; pub const BR: u8 = 0x0c; pub const RETURN: u8 = 0x0f;
+    pub const CALL: u8 = 0x10; pub const RETURN_CALL: u8 = 0x12; pub const RETURN_CALL_INDIRECT: u8 = 0x13;
+    pub const DROP: u8 = 0x1a; pub const SELECT: u8 = 0x1b;
+    pub const GET: u8 = 0x20; pub const SET: u8 = 0x21; pub const TEE: u8 = 0x22;
+    pub const I32_LOAD: u8 = 0x28; pub const I64_LOAD: u8 = 0x29; pub const I32_LOAD8_U: u8 = 0x2d;
+    pub const I64_LOAD8_S: u8 = 0x30; pub const I64_LOAD8_U: u8 = 0x31; pub const I64_LOAD16_S: u8 = 0x32;
+    pub const I64_LOAD16_U: u8 = 0x33; pub const I64_LOAD32_S: u8 = 0x34; pub const I64_LOAD32_U: u8 = 0x35;
+    pub const I64_STORE: u8 = 0x37; pub const I64_STORE8: u8 = 0x3c; pub const I64_STORE16: u8 = 0x3d; pub const I64_STORE32: u8 = 0x3e;
+    pub const I32_CONST: u8 = 0x41; pub const I64_CONST: u8 = 0x42;
+    pub const I32_EQZ: u8 = 0x45; pub const I32_EQ: u8 = 0x46; pub const I32_NE: u8 = 0x47; pub const I32_LT_S: u8 = 0x48;
+    pub const I64_EQZ: u8 = 0x50; pub const I64_EQ: u8 = 0x51; pub const I64_NE: u8 = 0x52;
+    pub const I64_LT_S: u8 = 0x53; pub const I64_LT_U: u8 = 0x54; pub const I64_LE_U: u8 = 0x58; pub const I64_GE_S: u8 = 0x59; pub const I64_GE_U: u8 = 0x5a;
+    pub const F32_EQ: u8 = 0x5b; pub const F64_EQ: u8 = 0x61; pub const F64_LT: u8 = 0x63; pub const F64_LE: u8 = 0x65;
+    pub const I32_CLZ: u8 = 0x67; pub const I32_CTZ: u8 = 0x68; pub const I32_POPCNT: u8 = 0x69;
+    pub const I32_ADD: u8 = 0x6a; pub const I32_SUB: u8 = 0x6b; pub const I32_AND: u8 = 0x71; pub const I32_OR: u8 = 0x72;
+    pub const I32_SHL: u8 = 0x74; pub const I32_SHR_S: u8 = 0x75; pub const I32_SHR_U: u8 = 0x76;
+    pub const I32_ROTL: u8 = 0x77; pub const I32_ROTR: u8 = 0x78;
+    pub const I64_CLZ: u8 = 0x79; pub const I64_CTZ: u8 = 0x7a; pub const I64_POPCNT: u8 = 0x7b;
+    pub const I64_ADD: u8 = 0x7c; pub const I64_SUB: u8 = 0x7d; pub const I64_MUL: u8 = 0x7e;
+    pub const I64_DIV_S: u8 = 0x7f; pub const I64_DIV_U: u8 = 0x80; pub const I64_REM_S: u8 = 0x81; pub const I64_REM_U: u8 = 0x82;
+    pub const I64_AND: u8 = 0x83; pub const I64_OR: u8 = 0x84; pub const I64_XOR: u8 = 0x85;
+    pub const I64_SHL: u8 = 0x86; pub const I64_SHR_S: u8 = 0x87; pub const I64_SHR_U: u8 = 0x88;
+    pub const I64_ROTL: u8 = 0x89; pub const I64_ROTR: u8 = 0x8a;
+    pub const F32_ADD: u8 = 0x92; pub const F32_SUB: u8 = 0x93; pub const F32_MUL: u8 = 0x94; pub const F32_DIV: u8 = 0x95;
+    pub const F64_ADD: u8 = 0xa0; pub const F64_SUB: u8 = 0xa1; pub const F64_MUL: u8 = 0xa2; pub const F64_DIV: u8 = 0xa3;
+    pub const F32_NEG: u8 = 0x8c; pub const F64_NEG: u8 = 0x9a; pub const F64_ABS: u8 = 0x99;
+    pub const WRAP: u8 = 0xa7; pub const EXT_S: u8 = 0xac; pub const EXT_U: u8 = 0xad;
+    pub const F64_CONVERT_I64_S: u8 = 0xb9; pub const F64_CONVERT_I64_U: u8 = 0xba; pub const F64_PROMOTE: u8 = 0xbb;
+    pub const I32_REINTERPRET: u8 = 0xbc; pub const I64_REINTERPRET: u8 = 0xbd;
+    pub const F32_REINTERPRET: u8 = 0xbe; pub const F64_REINTERPRET: u8 = 0xbf;
+    pub const I64_EXT8: u8 = 0xc2; pub const I64_EXT16: u8 = 0xc3; pub const I64_EXT32: u8 = 0xc4;
+    pub const I32: u8 = 0x7f; pub const I64: u8 = 0x7e; pub const F32: u8 = 0x7d; pub const F64: u8 = 0x7c; pub const VOID: u8 = 0x40;
+}
+
+fn leb(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+fn sleb(out: &mut Vec<u8>, mut v: i64) {
+    loop {
+        let b = v as u8 & 0x7f;
+        v >>= 7;
+        if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+    out.push(id);
+    leb(out, body.len() as u32);
+    out.extend_from_slice(body);
+}
+
+mod vec;
+
+const F_FILL: u32 = 0;
+const F_SLOW: u32 = 1;
+const F_CODE: u32 = 2;
+const F_CHAIN: u32 = 3;
+const F_LOOK: u32 = 4;
+const F_LOOK_W: u32 = 5;
+const F_REGION: u32 = 6;
+
+/// All regions of a batch as one module.
+fn module(q: &[Queued], tail: bool) -> Vec<u8> {
+    use w::{I32, I64};
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    let mut b = vec![6];
+    for (args, res) in [
+        (&[I32, I32, I64, I32][..], I32), // region
+        (&[I32, I32, I32, I64], I32),     // chain
+        (&[I32, I64, I64, I32], I32),     // fill
+        (&[I32, I32, I32, I32], I32),     // slow
+        (&[I32, I64], I32),               // code
+        (&[I32, I64, I64], I32),          // look
+    ] {
+        b.push(0x60);
+        leb(&mut b, args.len() as u32);
+        b.extend_from_slice(args);
+        b.extend([1, res]);
+    }
+    section(&mut m, 1, &b);
+
+    b = vec![5];
+    let import = |b: &mut Vec<u8>, name: &str, desc: &[u8]| {
+        b.extend([1, b'e', name.len() as u8]);
+        b.extend_from_slice(name.as_bytes());
+        b.extend_from_slice(desc);
+    };
+    import(&mut b, "memory", &[2, 0, 1]);
+    import(&mut b, "table", &[1, 0x70, 0, 0]);
+    for (n, t) in [("fill", 2), ("slow", 3), ("code", 4)] {
+        import(&mut b, n, &[0, t]);
+    }
+    section(&mut m, 2, &b);
+
+    b.clear();
+    leb(&mut b, q.len() as u32 + 3);
+    b.extend([1, 5, 5]);
+    b.extend(std::iter::repeat_n(0, q.len()));
+    section(&mut m, 3, &b);
+
+    b.clear();
+    leb(&mut b, q.len() as u32);
+    for (i, r) in q.iter().enumerate() {
+        b.extend([0, w::I32_CONST]);
+        sleb(&mut b, r.index as i64);
+        b.extend([w::END, 1]);
+        leb(&mut b, F_REGION + i as u32);
+    }
+    section(&mut m, 9, &b);
+
+    b.clear();
+    leb(&mut b, q.len() as u32 + 3);
+    for c in [chain(tail), look(false), look(true)] {
+        leb(&mut b, c.len() as u32);
+        b.extend_from_slice(&c);
+    }
+    for r in q {
+        leb(&mut b, r.code.len() as u32);
+        b.extend_from_slice(&r.code);
+    }
+    section(&mut m, 10, &b);
+    m
+}
+
+#[derive(Default)]
+struct Code(Vec<u8>);
+impl Code {
+    fn op(&mut self, o: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(o);
+        self
+    }
+    fn n(&mut self, o: u8, v: u32) -> &mut Self {
+        self.0.push(o);
+        leb(&mut self.0, v);
+        self
+    }
+    fn get(&mut self, l: u32) -> &mut Self {
+        self.n(w::GET, l)
+    }
+    fn set(&mut self, l: u32) -> &mut Self {
+        self.n(w::SET, l)
+    }
+    fn tee(&mut self, l: u32) -> &mut Self {
+        self.n(w::TEE, l)
+    }
+    fn i32(&mut self, v: i32) -> &mut Self {
+        self.0.push(w::I32_CONST);
+        sleb(&mut self.0, v as i64);
+        self
+    }
+    fn i64(&mut self, v: i64) -> &mut Self {
+        self.0.push(w::I64_CONST);
+        sleb(&mut self.0, v);
+        self
+    }
+    fn mem(&mut self, o: u8, offset: usize) -> &mut Self {
+        self.op(&[o, 0]);
+        leb(&mut self.0, offset as u32);
+        self
+    }
+}
+
+/// Continue at `t`: jump to its region, or return if it has none.
+fn chain(tail: bool) -> Vec<u8> {
+    use w::*;
+    let (cpu, budget, mm, t, e) = (0, 1, 2, 3, 4);
+    let mut c = Code(vec![1, 1, I32]);
+    c.get(cpu).get(t).mem(I64_STORE, offset_of!(Cpu, pc));
+    if tail {
+        c.get(budget).i32(1).op(&[I32_SUB]).tee(budget).i32(0).op(&[I32_LT_S, IF, VOID]);
+        c.get(budget).op(&[RETURN, END]);
+        // code TLB
+        let shift = 12 - size_of::<CTlbEntry>().trailing_zeros();
+        let mask = (CTLB_MASK as i32) * size_of::<CTlbEntry>() as i32;
+        let o = offset_of!(Mm, ctlb);
+        c.get(t).op(&[WRAP]).i32(shift as i32).op(&[I32_SHR_U]).i32(mask).op(&[I32_AND]).get(mm).op(&[I32_ADD]).tee(e);
+        c.mem(I64_LOAD, o + offset_of!(CTlbEntry, tag));
+        c.get(t).i64(!4095).op(&[I64_AND, I64_EQ, IF, VOID]);
+        c.get(e).mem(I32_LOAD, o + offset_of!(CTlbEntry, base));
+        c.get(t).op(&[WRAP]).i32(4094).op(&[I32_AND]).i32(2).op(&[I32_SHL, I32_ADD]).tee(e);
+        c.mem(I32_LOAD8_U, 0).i32(Op::Jit as i32).op(&[I32_EQ, IF, VOID]);
+        c.get(cpu).get(budget).get(t).i64(!4095).op(&[I64_AND]).get(mm);
+        c.get(e).mem(I32_LOAD, offset_of!(Insn, imm));
+        c.op(&[RETURN_CALL_INDIRECT, 0, 0, END, END]);
+    }
+    c.get(budget).op(&[END]);
+    c.0
+}
+
+/// Host address of the range from `va` to `last`, or 0.
+fn look(write: bool) -> Vec<u8> {
+    use w::*;
+    let (mm, va, last, e) = (0, 1, 2, 3);
+    let mut c = Code(vec![1, 1, I32]);
+    let bits = size_of::<TlbEntry>().trailing_zeros();
+    let o = if write { offset_of!(Mm, tlb_w) } else { offset_of!(Mm, tlb_r) };
+    c.get(va).op(&[WRAP]).i32(12 - bits as i32).op(&[I32_SHR_U]).i32((TLB_MASK as i32) << bits).op(&[I32_AND]);
+    c.get(mm).op(&[I32_ADD]).tee(e).mem(I64_LOAD, o + offset_of!(TlbEntry, tag));
+    c.get(last).i64(!4095).op(&[I64_AND, I64_EQ, IF, VOID]);
+    c.get(e).mem(I32_LOAD, o + offset_of!(TlbEntry, add)).get(va).op(&[WRAP, I32_ADD, RETURN, END]);
+    c.get(mm).get(va).get(last).i32(write as i32).n(CALL, F_FILL).op(&[END]);
+    c.0
+}
+
+// --- regions -----------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dest {
+    Block(usize),
+    /// Leave; byte offset from the start of the page.
+    Out(i64),
+}
+
+enum Term {
+    Goto(Dest),
+    /// Instruction that decides, taken, not taken.
+    If(Insn, Dest, Dest),
+    /// Jump to register + imm. The link has been written already.
+    /// Known places where it may go, as slot and block.
+    Dynamic(Vec<(i64, Dest)>),
+    /// The interpreter has to run the instruction at this slot.
+    Stop(i64),
+}
+
+struct Block {
+    /// First slot, counted from the start of the entry's page.
+    at: i64,
+    insns: Vec<(i64, Insn)>,
+    term: Term,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Label {
+    Block(usize),
+    Loop(usize),
+    /// Shared exit: writes this set of registers back, then goes on at NPC
+    /// (true) or returns to the interpreter at OFF.
+    Exit(u64, bool),
+    Other,
+}
+
+/// A run of accesses through an unchanged base register, translated once.
+struct Group {
+    min: i32,
+    end: i32,
+    write: bool,
+    first: usize,
+    last: usize,
+    local: u32,
+}
+
+const CPU: u32 = 0;
+const BUDGET: u32 = 1;
+const PVA: u32 = 2;
+const MM: u32 = 3;
+// i64 temporaries, then one i32 and one of each float type
+const A: u32 = 4;
+const B: u32 = 5;
+const C: u32 = 6;
+const NPC: u32 = 7;
+const T: u32 = 8;
+const FD: u32 = 9;
+const FS: u32 = 10;
+const OFF: u32 = 11;
+/// Three v128
+const V: u32 = 12;
+const REGS: u32 = 15;
+const X0: u8 = 32;
+
+/// Where a loop last found memory: guest page (i64) and host page (i32).
+#[derive(Clone, Copy)]
+struct Spot {
+    page: u32,
+    host: u32,
+}
+
+struct Compiler<'a> {
+    mm: &'a mut Mm,
+    pva: u64,
+    /// By distance from the entry's page; the entry's page is the first.
+    pages: Vec<(i64, *mut CodePage)>,
+    fma: bool,
+    c: Code,
+    tail: bool,
+    blocks: Vec<Block>,
+    /// Registers by number, x then f (+32): local + 1, or 0.
+    local: [u32; 64],
+    dirty_in: Vec<u64>,
+    dirty_out: Vec<u64>,
+    order: Vec<usize>,
+    children: Vec<Vec<usize>>,
+    merge: Vec<bool>,
+    head: Vec<bool>,
+    in_loop: Vec<bool>,
+    spots: BTreeMap<(u8, bool), Spot>,
+    /// Does the current block use them?
+    near: bool,
+    /// Registers to load at the start of a block.
+    loads: Vec<u64>,
+    /// Exits that are in use.
+    exits: BTreeSet<(u64, bool)>,
+    /// Registers to write back when the current block traps.
+    dirty: u64,
+    idom: Vec<usize>,
+    vt_in: Vec<Option<vec::Vt>>,
+    vt: Option<vec::Vt>,
+    /// Element size and pieces that the vector masks are valid for.
+    vmask: Option<(u32, u32)>,
+    page_base: u32,
+    labels: Vec<Label>,
+    h_base: u32,
+    h_used: u32,
+}
+
+fn size(op: Op) -> Option<(i32, bool)> {
+    use Op::*;
+    Some(match op {
+        Lb | Lbu => (1, false),
+        Lh | Lhu => (2, false),
+        Lw | Lwu | Flw => (4, false),
+        Ld | Fld => (8, false),
+        Sb => (1, true),
+        Sh => (2, true),
+        Sw | Fsw => (4, true),
+        Sd | Fsd => (8, true),
+        _ => return None,
+    })
+}
+fn raw(op: Op) -> bool {
+    use Op::*;
+    matches!(op, Fp | Amo | Csr | Cbo | VSet | VLoad | VStore | VArith)
+}
+const fn x(r: u8) -> u64 {
+    if r == 0 || r == X0 { 0 } else { 1 << r }
+}
+const fn f(r: u8) -> u64 {
+    1 << (32 + r)
+}
+
+/// Registers that an instruction reads and writes.
+fn effects(i: &Insn) -> (u64, u64) {
+    use Op::*;
+    let (rd, a, b) = (i.rd, i.rs1, i.rs2);
+    match i.op {
+        Nop | Fence | FenceI => (0, 0),
+        Lui | Auipc | PcRel | LdPcRel | Jal | JalFar | CallFar => (0, x(rd)),
+        J => (0, 0),
+        Jalr | Ret => (x(a), x(rd)),
+        Beq | Bne | Blt | Bge | Bltu | Bgeu | BeqFar | BneFar | BltFar | BgeFar | BltuFar | BgeuFar => (x(a) | x(b), 0),
+        AddiBne => (x(rd) | x(b), x(rd)),
+        Lb | Lh | Lw | Ld | Lbu | Lhu | Lwu => (x(a), x(rd)),
+        Sb | Sh | Sw | Sd => (x(a) | x(b), 0),
+        Flw | Fld => (x(a), f(rd)),
+        Fsw | Fsd => (x(a) | f(b), 0),
+        FaddD | FsubD | FmulD | FdivD | FaddS | FsubS | FmulS | FdivS | FsgnjD => (f(a) | f(b), f(rd)),
+        FeqD | FltD | FleD => (f(a) | f(b), x(rd)),
+        FmvXD => (f(a), x(rd)),
+        FmvDX => (x(a), f(rd)),
+        Addi | Slti | Sltiu | Xori | Ori | Andi | Slli | Srli | Srai | Addiw | Slliw | Srliw | Sraiw | SlliUw | Rori
+        | Roriw | Clz | Ctz | Cpop | Clzw | Ctzw | Cpopw | SextB | SextH | ZextH | Rev8 | OrcB | Bclri | Bexti | Binvi
+        | Bseti | SlliSrli => (x(a), x(rd)),
+        Fp | Amo | Csr | Cbo | VSet | VLoad | VStore | VArith => {
+            let w = i.imm as u32;
+            let (rd, a, b) = ((w >> 7 & 31) as u8, (w >> 15 & 31) as u8, (w >> 20 & 31) as u8);
+            match i.op {
+                Fp => {
+                    let (opc, f7) = (w >> 2 & 31, w >> 27);
+                    match opc {
+                        0b00001 => (x(a), f(rd)),
+                        0b01001 => (x(a) | f(b), 0),
+                        0b10000..=0b10011 => (f(a) | f(b) | f((w >> 27) as u8), f(rd)),
+                        _ => {
+                            let src = if matches!(f7, 0x1a | 0x1e) { x(a) } else { f(a) };
+                            (src | f(b), if matches!(f7, 0x14 | 0x18 | 0x1c) { x(rd) } else { f(rd) })
+                        }
+                    }
+                }
+                Amo => (x(a) | x(b), x(rd)),
+                Csr => (x(a), x(rd)),
+                Cbo => (x(a), 0),
+                VSet => (x(a) | x(b), x(rd)),
+                VLoad | VStore => (x(a) | x(b), 0),
+                // Scalars move both ways; the function decides.
+                _ => match w >> 12 & 7 {
+                    1 => (f(a), if w >> 26 == 0x10 { f(rd) } else { 0 }),
+                    2 => (0, if w >> 26 == 0x10 { x(rd) } else { 0 }),
+                    5 => (f(a), 0),
+                    4 | 6 => (x(a), 0),
+                    _ => (0, 0),
+                },
+            }
+        }
+        _ => (x(a) | x(b), x(rd)),
+    }
+}
+
+/// Length in slots.
+fn len(i: &Insn) -> i64 {
+    use Op::*;
+    let bytes = match i.op {
+        Lui | Auipc | PcRel | LdPcRel | Jal | J | JalFar | CallFar | AddiBne => i.rs1 as usize,
+        Beq | Bne | Blt | Bge | Bltu | Bgeu | BeqFar | BneFar | BltFar | BgeFar | BltuFar | BgeuFar | Sb | Sh | Sw | Sd
+        | Fsw | Fsd => i.rd as usize,
+        Flw | Fld | Lb | Lh | Lw | Ld | Lbu | Lhu | Lwu | Addi | Slti | Sltiu | Xori | Ori | Andi | Slli | Srli | Srai
+        | Addiw | Slliw | Srliw | Sraiw | SlliUw | Rori | Roriw | Clz | Ctz | Cpop | Clzw | Ctzw | Cpopw | SextB | SextH
+        | ZextH | Rev8 | OrcB | Bclri | Bexti | Binvi | Bseti | SlliSrli | Jalr | Ret | Nop | Fence | FenceI | Pause => i.rs2 as usize,
+        FaddD | FsubD | FmulD | FdivD | FaddS | FsubS | FmulS | FdivS | FeqD | FltD | FleD | FmvXD | FmvDX | FsgnjD => 16,
+        o if raw(o) => 16,
+        _ => i.imm as usize,
+    };
+    bytes as i64 / 8
+}
+
+enum Flow {
+    Next,
+    Jump(i64),
+    /// target, and the slot after the call
+    Call(i64, i64),
+    Cond(i64),
+    Dynamic,
+    Stop,
+}
+fn flow(s: i64, i: &Insn) -> Flow {
+    use Op::*;
+    let here = s * 2;
+    match i.op {
+        Beq | Bne | Blt | Bge | Bltu | Bgeu => Flow::Cond(here + i.imm as i64 / 4),
+        BeqFar | BneFar | BltFar | BgeFar | BltuFar | BgeuFar => Flow::Cond(here + i.imm as i64),
+        AddiBne => Flow::Cond(here + (i.imm >> 8) as i64 / 4),
+        J => Flow::Jump(here + i.imm as i64 / 4),
+        Jal => Flow::Call(here + i.imm as i64 / 4, s + len(i)),
+        JalFar | CallFar => {
+            let t = (here + i.imm as i64) & !1;
+            if i.rd == 1 { Flow::Call(t, s + len(i)) } else { Flow::Jump(t) }
+        }
+        Jalr | Ret => Flow::Dynamic,
+        Undecoded | PageEnd | Cross | Illegal | Ecall | Ebreak | Pause | Jit => Flow::Stop,
+        _ => Flow::Next,
+    }
+}
+
+impl Compiler<'_> {
+    fn page(&mut self, d: i64) -> Option<*mut CodePage> {
+        if let Some(p) = self.pages.iter().find(|p| p.0 == d) {
+            return Some(p.1);
+        }
+        if self.pages.len() >= MAX_PAGES {
+            return None;
+        }
+        let b = self.mm.code_page(self.pva.wrapping_add((d * PAGE as i64) as u64)).ok()?;
+        self.pages.push((d, b as *mut CodePage));
+        Some(b as *mut CodePage)
+    }
+
+    /// The instruction at a slot, if it was executed before.
+    fn insn(&mut self, s: i64) -> Option<Insn> {
+        let d = s.div_euclid(SLOTS as i64);
+        let n = s.rem_euclid(SLOTS as i64) as usize;
+        // SAFETY: pages of the address space live while we compile.
+        let p = unsafe { &*self.page(d)? };
+        let i = p.jit.entries.get(&(n as u16)).map_or(p.slots[n], |e| e.0);
+        match i.op {
+            Op::Undecoded => None,
+            Op::Cross => unsafe {
+                let lo = (p.raw.add(4094) as *const u16).read() as u32;
+                let next = &*self.page(d + 1)?;
+                let hi = (next.raw as *const u16).read() as u32;
+                Some(decode(lo | hi << 16, None))
+            },
+            _ => Some(i),
+        }
+    }
+
+    /// Where the indirect jump at a slot will probably go.
+    fn guess(&mut self, s: i64) -> Option<i64> {
+        let p = self.page(s.div_euclid(SLOTS as i64))?;
+        let from = p as usize + s.rem_euclid(SLOTS as i64) as usize * 8;
+        let (slot, to) = jit().targets[(from >> 3) & (TARGETS - 1)];
+        (slot == from).then(|| (to.wrapping_sub(self.pva) as i64) >> 1)
+    }
+
+    /// Function body, and the pages besides the first that it came from.
+    fn compile(
+        mm: &mut Mm,
+        pva: u64,
+        page: &mut CodePage,
+        entry: usize,
+        tail: bool,
+        fma: bool,
+    ) -> Option<(Vec<u8>, Vec<*mut CodePage>)> {
+        let mut c = Compiler {
+            mm,
+            pva,
+            pages: vec![(0, page)],
+            fma,
+            c: Code::default(),
+            tail,
+            blocks: Vec::new(),
+            local: [0; 64],
+            dirty_in: Vec::new(),
+            dirty_out: Vec::new(),
+            order: Vec::new(),
+            children: Vec::new(),
+            merge: Vec::new(),
+            head: Vec::new(),
+            in_loop: Vec::new(),
+            spots: BTreeMap::new(),
+            near: false,
+            loads: Vec::new(),
+            exits: BTreeSet::new(),
+            dirty: 0,
+            idom: Vec::new(),
+            vt_in: Vec::new(),
+            vt: None,
+            vmask: None,
+            page_base: 0,
+            labels: Vec::new(),
+            h_base: 0,
+            h_used: 0,
+        };
+        let first = c.insn(entry as i64)?;
+        if matches!(flow(entry as i64, &first), Flow::Stop) {
+            return None;
+        }
+        c.discover(entry as i64);
+        c.structure();
+        let pages = c.pages[1..].iter().map(|p| p.1).collect();
+        Some((c.generate(), pages))
+    }
+
+    /// Find the blocks that belong to the region.
+    fn discover(&mut self, entry: i64) {
+        let mut leaders = BTreeSet::from([entry]);
+        let mut work = std::collections::VecDeque::from([entry]);
+        let mut code: BTreeMap<i64, Insn> = BTreeMap::new();
+        // call target -> slots behind the calls
+        let mut calls: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        let mut guesses: BTreeMap<i64, i64> = BTreeMap::new();
+        let far = |a: i64, b: i64| a.div_euclid(SLOTS as i64) != b.div_euclid(SLOTS as i64);
+        while let Some(mut s) = work.pop_front() {
+            while code.len() < MAX_INSNS && !code.contains_key(&s) {
+                let Some(i) = self.insn(s) else { break };
+                code.insert(s, i);
+                let next = s + len(&i);
+                let guess = if i.op == Op::Jalr { self.guess(s) } else { None };
+                let mut lead = |t: i64| {
+                    if leaders.insert(t) {
+                        work.push_back(t);
+                    }
+                };
+                match flow(s, &i) {
+                    Flow::Next if far(s, next) => {
+                        lead(next);
+                        break;
+                    }
+                    Flow::Next => s = next,
+                    Flow::Jump(t) => {
+                        lead(t >> 1);
+                        break;
+                    }
+                    Flow::Call(t, back) => {
+                        lead(back);
+                        lead(t >> 1);
+                        calls.entry(t >> 1).or_default().push(back);
+                        break;
+                    }
+                    Flow::Cond(t) => {
+                        lead(next);
+                        lead(t >> 1);
+                        break;
+                    }
+                    Flow::Dynamic => {
+                        if let Some(t) = guess {
+                            guesses.insert(s, t);
+                            lead(t);
+                            if i.rd == 1 {
+                                lead(next);
+                                calls.entry(t).or_default().push(next);
+                            }
+                        }
+                        break;
+                    }
+                    Flow::Stop => break,
+                }
+            }
+        }
+        // Where each `ret` may go: behind the calls of its function.
+        let mut returns: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for (t, sites) in &calls {
+            let mut seen = BTreeSet::new();
+            let mut work = vec![*t];
+            while let Some(mut s) = work.pop() {
+                while seen.insert(s) {
+                    let Some(i) = code.get(&s) else { break };
+                    let next = s + len(i);
+                    match flow(s, i) {
+                        Flow::Next => s = next,
+                        Flow::Jump(t) => s = t >> 1,
+                        Flow::Call(_, back) => s = back,
+                        Flow::Cond(t) => {
+                            work.push(t >> 1);
+                            s = next;
+                        }
+                        Flow::Dynamic if i.op == Op::Ret && i.rs1 == 1 => {
+                            returns.entry(s).or_default().extend(sites);
+                            break;
+                        }
+                        Flow::Dynamic if i.op == Op::Jalr && i.rd == 1 => s = next,
+                        Flow::Dynamic => match guesses.get(&s) {
+                            Some(t) => s = *t,
+                            None => break,
+                        },
+                        Flow::Stop => break,
+                    }
+                }
+            }
+        }
+        let list: Vec<i64> = std::iter::once(entry)
+            .chain(leaders.iter().copied().filter(|l| *l != entry && code.contains_key(l)))
+            .collect();
+        let index: BTreeMap<i64, usize> = list.iter().enumerate().map(|(i, s)| (*s, i)).collect();
+        let dest = |s: i64| index.get(&s).map_or(Dest::Out(s * 2), |b| Dest::Block(*b));
+        for l in list {
+            let mut insns = Vec::new();
+            let mut s = l;
+            let term = loop {
+                let i = match code.get(&s) {
+                    Some(i) if s == l || !index.contains_key(&s) => *i,
+                    _ => break Term::Goto(dest(s)),
+                };
+                let next = s + len(&i);
+                match flow(s, &i) {
+                    Flow::Next => {
+                        insns.push((s, i));
+                        s = next;
+                    }
+                    Flow::Jump(t) | Flow::Call(t, _) => {
+                        insns.push((s, i));
+                        break Term::Goto(dest(t >> 1));
+                    }
+                    Flow::Cond(t) => {
+                        insns.push((s, i));
+                        break Term::If(i, dest(t >> 1), dest(next));
+                    }
+                    Flow::Dynamic => {
+                        insns.push((s, i));
+                        let mut known = returns.remove(&s).unwrap_or_default();
+                        known.extend(guesses.get(&s));
+                        known.sort();
+                        known.dedup();
+                        known.truncate(MAX_SITES);
+                        break Term::Dynamic(known.iter().map(|b| (*b, dest(*b))).filter(|k| matches!(k.1, Dest::Block(_))).collect());
+                    }
+                    Flow::Stop => break Term::Stop(s),
+                }
+            };
+            self.blocks.push(Block { at: l, insns, term });
+        }
+    }
+
+    fn succ(&self, b: usize) -> Vec<usize> {
+        let d = |d: &Dest| match d {
+            Dest::Block(b) => Some(*b),
+            Dest::Out(_) => None,
+        };
+        match &self.blocks[b].term {
+            Term::Goto(a) => d(a).into_iter().collect(),
+            Term::If(_, a, b) => d(a).into_iter().chain(d(b)).collect(),
+            Term::Dynamic(k) => k.iter().filter_map(|k| d(&k.1)).collect(),
+            Term::Stop(_) => Vec::new(),
+        }
+    }
+
+    /// Dominator tree, loop headers and merge points; cuts irreducible edges.
+    fn structure(&mut self) {
+        let n = self.blocks.len();
+        loop {
+            // reverse postorder
+            let mut state = vec![false; n];
+            let mut post = Vec::new();
+            let mut stack = vec![(0, self.succ(0))];
+            state[0] = true;
+            while let Some((b, s)) = stack.last_mut() {
+                match s.pop() {
+                    Some(t) if !state[t] => {
+                        state[t] = true;
+                        let s = self.succ(t);
+                        stack.push((t, s));
+                    }
+                    Some(_) => {}
+                    None => {
+                        post.push(*b);
+                        stack.pop();
+                    }
+                }
+            }
+            post.reverse();
+            let mut rpo = vec![usize::MAX; n];
+            for (i, b) in post.iter().enumerate() {
+                rpo[*b] = i;
+            }
+            let mut preds = vec![Vec::new(); n];
+            for &b in &post {
+                for t in self.succ(b) {
+                    preds[t].push(b);
+                }
+            }
+            let mut idom = vec![usize::MAX; n];
+            idom[0] = 0;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &b in &post[1..] {
+                    let mut new = usize::MAX;
+                    for &p in &preds[b] {
+                        if idom[p] == usize::MAX {
+                            continue;
+                        }
+                        if new == usize::MAX {
+                            new = p;
+                            continue;
+                        }
+                        let (mut a, mut c) = (new, p);
+                        while a != c {
+                            while rpo[a] > rpo[c] {
+                                a = idom[a];
+                            }
+                            while rpo[c] > rpo[a] {
+                                c = idom[c];
+                            }
+                        }
+                        new = a;
+                    }
+                    if idom[b] != new {
+                        idom[b] = new;
+                        changed = true;
+                    }
+                }
+            }
+            let dominates = |a: usize, mut b: usize| loop {
+                if a == b {
+                    return true;
+                }
+                if b == 0 {
+                    return false;
+                }
+                b = idom[b];
+            };
+            let mut cut = Vec::new();
+            self.head = vec![false; n];
+            self.merge = vec![false; n];
+            for &b in &post {
+                let mut forward = 0;
+                for &p in &preds[b] {
+                    if rpo[p] < rpo[b] {
+                        forward += 1;
+                    } else if dominates(b, p) {
+                        self.head[b] = true;
+                    } else {
+                        cut.push((p, b));
+                    }
+                }
+                self.merge[b] = forward > 1;
+            }
+            if cut.is_empty() {
+                self.children = vec![Vec::new(); n];
+                // Latest first: that one gets the outermost block.
+                for &b in post[1..].iter().rev() {
+                    self.children[idom[b]].push(b);
+                }
+                // Natural loops: what reaches a back edge without the header.
+                self.in_loop = vec![false; n];
+                for &b in post.iter().filter(|b| self.head[**b]) {
+                    self.in_loop[b] = true;
+                    let mut seen = BTreeSet::from([b]);
+                    let mut work: Vec<usize> = preds[b].iter().copied().filter(|p| rpo[*p] >= rpo[b]).collect();
+                    while let Some(p) = work.pop() {
+                        if seen.insert(p) {
+                            self.in_loop[p] = true;
+                            work.extend(&preds[p]);
+                        }
+                    }
+                }
+                self.order = post;
+                self.idom = idom;
+                return;
+            }
+            let start: Vec<i64> = self.blocks.iter().map(|b| b.at * 2).collect();
+            for (p, b) in cut {
+                let fix = |d: &mut Dest| {
+                    if *d == Dest::Block(b) {
+                        *d = Dest::Out(start[b]);
+                    }
+                };
+                match &mut self.blocks[p].term {
+                    Term::Goto(a) => fix(a),
+                    Term::If(_, a, b) => {
+                        fix(a);
+                        fix(b);
+                    }
+                    Term::Dynamic(k) => k.retain(|k| k.1 != Dest::Block(b)),
+                    Term::Stop(_) => {}
+                }
+            }
+        }
+    }
+
+    // --- code generation ---
+
+    fn generate(mut self) -> Vec<u8> {
+        // Which registers are used, and which may differ from memory where.
+        let n = self.blocks.len();
+        let mut used = 0;
+        let mut gen = vec![0; n];
+        let mut touched = vec![0; n];
+        for &b in &self.order {
+            for (_, i) in &self.blocks[b].insns {
+                let (r, d) = effects(i);
+                used |= r | d;
+                touched[b] |= r | d;
+                gen[b] |= d;
+            }
+        }
+        self.vector_types();
+        self.dirty_in = vec![0; n];
+        self.dirty_out = gen.clone();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &self.order {
+                for t in self.succ(b) {
+                    let v = self.dirty_in[t] | self.dirty_out[b];
+                    if v != self.dirty_in[t] {
+                        self.dirty_in[t] = v;
+                        self.dirty_out[t] |= v;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Load a register in the last block that dominates every block where it
+        // is used or may be dirty, but not in a loop.
+        self.loads = vec![0; n];
+        let mut depth = vec![0; n];
+        for &b in &self.order[1..] {
+            depth[b] = depth[self.idom[b]] + 1;
+        }
+        for r in 0..64 {
+            let mut at = usize::MAX;
+            for &b in &self.order {
+                if (touched[b] | self.dirty_out[b]) >> r & 1 == 0 {
+                    continue;
+                }
+                let mut b = b;
+                if at == usize::MAX {
+                    at = b;
+                }
+                while at != b {
+                    if depth[at] > depth[b] {
+                        at = self.idom[at];
+                    } else {
+                        b = self.idom[b];
+                    }
+                }
+            }
+            if at != usize::MAX {
+                while self.in_loop[at] && at != 0 {
+                    at = self.idom[at];
+                }
+                self.loads[at] |= 1 << r;
+            }
+        }
+        let mut next = REGS;
+        for r in 0..64 {
+            if used >> r & 1 == 1 {
+                self.local[r] = next + 1;
+                next += 1;
+            }
+        }
+        // One spot per base register and direction that loops use.
+        for &b in self.order.iter().filter(|b| self.in_loop[**b]) {
+            for (_, i) in &self.blocks[b].insns {
+                let access = size(i.op).map(|(_, write)| (i.rs1, write)).or(vec::vmem(i));
+                if let Some((base, write)) = access {
+                    if base != 0 && self.spots.len() < MAX_SPOTS {
+                        let k = self.spots.len() as u32;
+                        self.spots.entry((base, write)).or_insert(Spot { page: next + k, host: k });
+                    }
+                }
+            }
+        }
+        let spots = self.spots.len() as u32;
+        let regs = next - REGS;
+        next += spots;
+        for s in self.spots.values_mut() {
+            s.host += next;
+        }
+        next += spots;
+        self.page_base = next;
+        next += self.pages.len() as u32;
+        self.h_base = next;
+        for s in self.spots.values() {
+            // not within 4096 bytes of any address
+            self.c.i64(1 << 62).set(s.page);
+        }
+        // Registers that are loaded at the start can be stored at any exit, so
+        // most exits can share one piece of code.
+        let any = self.order.iter().fold(0, |a, b| a | self.dirty_out[*b]);
+        for b in 0..n {
+            self.dirty_out[b] |= self.loads[0] & any;
+            self.dirty_in[b] |= self.loads[0] & any;
+        }
+        let mut exits = BTreeSet::new();
+        for &b in &self.order {
+            for set in [self.dirty_in[b], self.dirty_out[b]] {
+                exits.extend([(set, false), (set, true)]);
+            }
+        }
+        for (set, chain) in &exits {
+            self.c.op(&[w::BLOCK, w::VOID]);
+            self.labels.push(Label::Exit(*set, *chain));
+        }
+        self.tree(0);
+        // Every path branched or returned.
+        self.c.op(&[w::UNREACHABLE]);
+        while let Some(Label::Exit(set, chain)) = self.labels.pop() {
+            self.c.op(&[w::END]);
+            if !self.exits.contains(&(set, chain)) {
+                self.c.op(&[w::UNREACHABLE]);
+                continue;
+            }
+            self.write_back(set);
+            self.c.get(CPU);
+            if chain {
+                self.c.get(BUDGET).get(MM).get(NPC);
+                if self.tail {
+                    self.c.n(w::RETURN_CALL, F_CHAIN);
+                } else {
+                    self.c.n(w::CALL, F_CHAIN).op(&[w::RETURN]);
+                }
+            } else {
+                self.c.get(PVA).get(OFF).op(&[w::I64_ADD]).mem(w::I64_STORE, offset_of!(Cpu, pc));
+                self.c.get(BUDGET).op(&[w::RETURN]);
+            }
+        }
+        self.c.op(&[w::END]);
+
+        let mut out = Vec::with_capacity(self.c.0.len() + 32);
+        out.push(8);
+        let ints = spots + self.pages.len() as u32 + self.h_used;
+        for (n, t) in [(4, w::I64), (1, w::I32), (1, w::F64), (1, w::F32), (1, w::I64), (3, 0x7b), (regs + spots, w::I64), (ints, w::I32)] {
+            leb(&mut out, n);
+            out.push(t);
+        }
+        out.extend_from_slice(&self.c.0);
+        out
+    }
+
+    /// The page of this block must be the one that was compiled.
+    fn guard(&mut self, b: usize) {
+        use w::*;
+        let d = self.blocks[b].at.div_euclid(SLOTS as i64);
+        if d == 0 {
+            return;
+        }
+        let k = self.pages.iter().position(|p| p.0 == d).unwrap();
+        let ok = self.page_base + k as u32;
+        let base = self.pages[k].1 as usize;
+        self.c.get(ok).op(&[I32_EQZ, IF, VOID]).get(MM);
+        self.pc(d * PAGE as i64);
+        self.c.n(CALL, F_CODE).i32(base as i32).op(&[I32_NE, IF, VOID]);
+        self.labels.extend([Label::Other, Label::Other]);
+        self.pc(self.blocks[b].at * 2);
+        self.c.set(NPC);
+        self.chain(b);
+        self.labels.truncate(self.labels.len() - 2);
+        self.c.op(&[END]).i32(1).set(ok).op(&[END]);
+    }
+
+    fn tree(&mut self, b: usize) {
+        for r in 0..64 {
+            if self.loads[b] >> r & 1 == 1 {
+                self.c.get(CPU).mem(w::I64_LOAD, reg_offset(r)).set(self.local[r] - 1);
+            }
+        }
+        let merges: Vec<usize> = self.children[b].iter().copied().filter(|c| self.merge[*c]).collect();
+        if self.head[b] {
+            self.c.op(&[w::LOOP, w::VOID]);
+            self.labels.push(Label::Loop(b));
+            let start = self.blocks[b].at * 2;
+            self.c.get(BUDGET).i32(1).op(&[w::I32_SUB]).tee(BUDGET).i32(0).op(&[w::I32_LT_S, w::IF, w::VOID]);
+            self.labels.push(Label::Other);
+            self.c.i64(start).set(OFF);
+            self.exit(self.dirty_in[b], false);
+            self.labels.pop();
+            self.c.op(&[w::END]);
+        }
+        self.within(b, &merges);
+        if self.head[b] {
+            self.labels.pop();
+            self.c.op(&[w::END]);
+        }
+    }
+
+    fn within(&mut self, b: usize, merges: &[usize]) {
+        let Some((&y, rest)) = merges.split_first() else {
+            self.block(b);
+            return;
+        };
+        self.c.op(&[w::BLOCK, w::VOID]);
+        self.labels.push(Label::Block(y));
+        self.within(b, rest);
+        self.labels.pop();
+        self.c.op(&[w::END]);
+        self.tree(y);
+    }
+
+    fn exit(&mut self, set: u64, chain: bool) {
+        let d = self.labels.iter().rev().position(|l| *l == Label::Exit(set, chain)).unwrap() as u32;
+        self.c.n(w::BR, d);
+        self.exits.insert((set, chain));
+    }
+    /// Return to the interpreter at the page offset in OFF.
+    fn trap(&mut self) {
+        self.exit(self.dirty, false);
+    }
+
+    fn pc(&mut self, off: i64) {
+        self.c.get(PVA).i64(off).op(&[w::I64_ADD]);
+    }
+
+    fn write_back(&mut self, set: u64) {
+        for r in 0..64 {
+            if set >> r & 1 == 1 {
+                self.c.get(CPU).get(self.local[r] - 1).mem(w::I64_STORE, reg_offset(r));
+            }
+        }
+    }
+
+    /// Go on at the address in NPC, outside the region.
+    fn chain(&mut self, b: usize) {
+        self.exit(self.dirty_out[b], true);
+    }
+
+    fn goto(&mut self, from: usize, d: Dest) {
+        match d {
+            Dest::Out(off) => {
+                self.pc(off);
+                self.c.set(NPC);
+                self.chain(from);
+            }
+            Dest::Block(t) => {
+                let want = |l: &Label| match l {
+                    Label::Block(b) | Label::Loop(b) => *b == t,
+                    Label::Exit(..) | Label::Other => false,
+                };
+                match self.labels.iter().rposition(want) {
+                    Some(at) => {
+                        let d = (self.labels.len() - 1 - at) as u32;
+                        self.c.n(w::BR, d);
+                    }
+                    None => self.tree(t),
+                }
+            }
+        }
+    }
+
+    fn block(&mut self, b: usize) {
+        self.guard(b);
+        self.near = self.in_loop[b];
+        self.vector_block(b);
+        let insns = std::mem::take(&mut self.blocks[b].insns);
+        let (groups, member) = self.groups(&insns);
+        self.dirty = self.dirty_out[b];
+        for (n, (s, i)) in insns.iter().enumerate() {
+            self.one(n, *s, i, &groups, member[n]);
+        }
+        let term = std::mem::replace(&mut self.blocks[b].term, Term::Stop(0));
+        match term {
+            Term::Goto(d) => self.goto(b, d),
+            Term::Stop(s) => {
+                self.c.i64(s * 2).set(OFF);
+                self.trap();
+            }
+            Term::If(i, yes, no) => {
+                self.cond(&i);
+                self.c.op(&[w::IF, w::VOID]);
+                self.labels.push(Label::Other);
+                self.goto(b, yes);
+                self.labels.pop();
+                self.c.op(&[w::END]);
+                self.goto(b, no);
+            }
+            Term::Dynamic(known) => {
+                for (s, d) in known {
+                    self.c.get(NPC);
+                    self.pc(s * 2);
+                    self.c.op(&[w::I64_EQ, w::IF, w::VOID]);
+                    self.labels.push(Label::Other);
+                    self.goto(b, d);
+                    self.labels.pop();
+                    self.c.op(&[w::END]);
+                }
+                self.chain(b);
+            }
+        }
+    }
+
+    fn cond(&mut self, i: &Insn) {
+        use Op::*;
+        if i.op == AddiBne {
+            self.x(i.rd);
+        } else {
+            self.x(i.rs1);
+        }
+        self.x(i.rs2);
+        self.c.op(&[match i.op {
+            Beq | BeqFar => w::I64_EQ,
+            Bne | BneFar | AddiBne => w::I64_NE,
+            Blt | BltFar => w::I64_LT_S,
+            Bge | BgeFar => w::I64_GE_S,
+            Bltu | BltuFar => w::I64_LT_U,
+            _ => w::I64_GE_U,
+        }]);
+    }
+
+    /// Find accesses that share a base register and a page.
+    fn groups(&mut self, insns: &[(i64, Insn)]) -> (Vec<Group>, Vec<Option<usize>>) {
+        let mut groups: Vec<Group> = Vec::new();
+        let mut member = vec![None; insns.len()];
+        let mut open = [None::<usize>; 32];
+        for (n, (_, i)) in insns.iter().enumerate() {
+            if raw(i.op) && !matches!(i.op, Op::Csr | Op::VSet | Op::VArith) {
+                open = [None; 32];
+            }
+            if let Some((sz, write)) = size(i.op) {
+                let base = i.rs1 as usize;
+                if base != 0 {
+                    let g = open[base].filter(|g| {
+                        let g = &groups[*g];
+                        g.end.max(i.imm + sz) - g.min.min(i.imm) <= 1024
+                    });
+                    let g = g.unwrap_or_else(|| {
+                        groups.push(Group { min: i.imm, end: i.imm + sz, write, first: n, last: n, local: 0 });
+                        groups.len() - 1
+                    });
+                    open[base] = Some(g);
+                    let e = &mut groups[g];
+                    e.min = e.min.min(i.imm);
+                    e.end = e.end.max(i.imm + sz);
+                    e.write |= write;
+                    e.last = n;
+                    member[n] = Some(g);
+                }
+            }
+            let d = effects(i).1 as u32;
+            for (r, o) in open.iter_mut().enumerate() {
+                if d >> r & 1 == 1 {
+                    *o = None;
+                }
+            }
+        }
+        let mut k = 0;
+        for g in groups.iter_mut() {
+            if g.first != g.last {
+                g.local = self.h_base + k;
+                k += 1;
+            }
+        }
+        self.h_used = self.h_used.max(k);
+        for m in member.iter_mut() {
+            if m.is_some_and(|g| groups[g].local == 0) {
+                *m = None;
+            }
+        }
+        (groups, member)
+    }
+
+    /// Push an integer register.
+    fn x(&mut self, r: u8) {
+        if r == 0 || r == X0 {
+            self.c.i64(0);
+        } else {
+            self.c.get(self.local[r as usize] - 1);
+        }
+    }
+    fn set_x(&mut self, r: u8) {
+        if r == 0 || r == X0 {
+            self.c.op(&[w::DROP]);
+        } else {
+            self.c.set(self.local[r as usize] - 1);
+        }
+    }
+    fn f(&mut self, r: u8) {
+        self.c.get(self.local[32 + r as usize] - 1);
+    }
+    fn set_f(&mut self, r: u8) {
+        self.c.set(self.local[32 + r as usize] - 1);
+    }
+    fn fd(&mut self, r: u8) {
+        self.f(r);
+        self.c.op(&[w::F64_REINTERPRET]);
+    }
+    /// Push a float32 after the NaN-boxing check.
+    fn fs(&mut self, r: u8) {
+        self.f(r);
+        self.c.op(&[w::WRAP]).i32(0x7fc0_0000);
+        self.f(r);
+        self.c.i64(32).op(&[w::I64_SHR_U]).i64(0xffff_ffff).op(&[w::I64_EQ, w::SELECT, w::F32_REINTERPRET]);
+    }
+    fn put_d(&mut self, rd: u8) {
+        self.c.tee(FD).op(&[w::I64_REINTERPRET]).i64(0x7ff8 << 48).get(FD).get(FD).op(&[w::F64_EQ, w::SELECT]);
+        self.set_f(rd);
+    }
+    fn put_s(&mut self, rd: u8) {
+        self.c.tee(FS).op(&[w::I32_REINTERPRET]).i32(0x7fc0_0000).get(FS).get(FS).op(&[w::F32_EQ, w::SELECT, w::EXT_U]);
+        self.c.i64(-1 << 32).op(&[w::I64_OR]);
+        self.set_f(rd);
+    }
+
+    /// Push the host address for `span` bytes at the address in A, or 0.
+    fn translate(&mut self, base: u8, span: i32, write: bool) {
+        use w::*;
+        let fun = if write { F_LOOK_W } else { F_LOOK };
+        let spot = self.spots.get(&(base, write)).copied().filter(|_| self.near);
+        if let Some(s) = spot {
+            self.c.get(A).get(s.page).op(&[I64_SUB]).tee(B).i64(4096 - span as i64).op(&[I64_LE_U, IF, I32]);
+            self.c.get(s.host).get(B).op(&[WRAP, I32_ADD, ELSE]);
+        } else if !self.near {
+            self.c.get(MM).get(A).get(A);
+            if span > 1 {
+                self.c.i64(span as i64 - 1).op(&[I64_ADD]);
+            }
+            self.c.n(CALL, fun);
+            return;
+        } else {
+            let add = self.tlb(span, write);
+            self.c.op(&[IF, I32]).get(T).mem(I32_LOAD, add).get(A).op(&[WRAP, I32_ADD, ELSE]);
+        }
+        self.c.get(MM).get(A).get(A);
+        if span > 1 {
+            self.c.i64(span as i64 - 1).op(&[I64_ADD]);
+        }
+        self.c.n(CALL, fun).set(T);
+        if let Some(s) = spot {
+            self.c.get(T).op(&[IF, VOID]).get(A).i64(!4095).op(&[I64_AND]).set(s.page);
+            self.c.get(T).i32(!4095).op(&[I32_AND]).set(s.host).op(&[END]);
+        }
+        self.c.get(T).op(&[END]);
+    }
+
+    /// T = address of the TLB entry for the address in A; pushes "hit".
+    fn tlb(&mut self, span: i32, write: bool) -> usize {
+        use w::*;
+        let bits = size_of::<TlbEntry>().trailing_zeros();
+        let o = if write { offset_of!(Mm, tlb_w) } else { offset_of!(Mm, tlb_r) };
+        self.c.get(A).op(&[WRAP]).i32(12 - bits as i32).op(&[I32_SHR_U]).i32((TLB_MASK as i32) << bits).op(&[I32_AND]);
+        self.c.get(MM).op(&[I32_ADD]).tee(T).mem(I64_LOAD, o + offset_of!(TlbEntry, tag)).get(A);
+        if span > 1 {
+            self.c.i64(span as i64 - 1).op(&[I64_ADD]);
+        }
+        self.c.i64(!4095).op(&[I64_AND, I64_EQ]);
+        o + offset_of!(TlbEntry, add)
+    }
+
+    /// Emit a memory access. Loads leave the value on the stack.
+    fn access(&mut self, n: usize, s: i64, i: &Insn, groups: &[Group], member: Option<usize>) {
+        use w::*;
+        let (sz, write) = size(i.op).unwrap();
+        let direct = match i.op {
+            Op::Lb => I64_LOAD8_S,
+            Op::Lbu => I64_LOAD8_U,
+            Op::Lh => I64_LOAD16_S,
+            Op::Lhu => I64_LOAD16_U,
+            Op::Lw => I64_LOAD32_S,
+            Op::Lwu | Op::Flw => I64_LOAD32_U,
+            Op::Ld | Op::Fld => I64_LOAD,
+            Op::Sb => I64_STORE8,
+            Op::Sh => I64_STORE16,
+            Op::Sw | Op::Fsw => I64_STORE32,
+            _ => I64_STORE,
+        };
+        let (addr, offset) = match member {
+            Some(g) => {
+                let g = &groups[g];
+                if g.first == n {
+                    self.address(i.rs1, g.min);
+                    self.translate(i.rs1, g.end - g.min, g.write);
+                    self.c.tee(g.local).op(&[I32_EQZ]);
+                    self.leave_if(s);
+                }
+                (g.local, i.imm - g.min)
+            }
+            None => {
+                self.address(i.rs1, i.imm);
+                self.translate(i.rs1, sz, write);
+                self.c.tee(T).op(&[I32_EQZ]);
+                self.leave_if(s);
+                (T, 0)
+            }
+        };
+        self.c.get(addr);
+        if matches!(i.op, Op::Fsw | Op::Fsd) {
+            self.f(i.rs2);
+        } else if write {
+            self.x(i.rs2);
+        }
+        self.c.mem(direct, offset as usize);
+    }
+
+    /// A = register + offset
+    fn address(&mut self, r: u8, imm: i32) {
+        self.x(r);
+        if imm != 0 {
+            self.c.i64(imm as i64).op(&[w::I64_ADD]);
+        }
+        self.c.set(A);
+    }
+
+    /// Let the interpreter run the instruction at `s` if the condition holds.
+    fn leave_if(&mut self, s: i64) {
+        self.c.op(&[w::IF, w::VOID]).i64(s * 2).set(OFF);
+        self.labels.push(Label::Other);
+        self.trap();
+        self.labels.pop();
+        self.c.op(&[w::END]);
+    }
+
+    /// Consume a result like that of `rt_slow`.
+    fn check(&mut self, s: i64, len: i64) {
+        use w::*;
+        self.c.tee(T).op(&[IF, VOID]);
+        self.labels.push(Label::Other);
+        self.c.i64(s * 2).i64((s + len) * 2).get(T).i32(1).op(&[I32_EQ, SELECT]).set(OFF);
+        self.trap();
+        self.labels.pop();
+        self.c.op(&[END]);
+    }
+
+    fn one(&mut self, n: usize, s: i64, i: &Insn, groups: &[Group], member: Option<usize>) {
+        use w::*;
+        let here = s * 2;
+        let (rd, a, b, imm) = (i.rd, i.rs1, i.rs2, i.imm as i64);
+
+        // rd = a op b
+        macro_rules! rr {
+            ($($o:expr),*) => {{
+                self.x(a);
+                self.x(b);
+                self.c.op(&[$($o),*]);
+                self.set_x(rd);
+            }};
+        }
+        // rd = a op imm
+        macro_rules! ri {
+            ($v:expr, $($o:expr),*) => {{
+                self.x(a);
+                self.c.i64($v).op(&[$($o),*]);
+                self.set_x(rd);
+            }};
+        }
+        // 32-bit operations
+        macro_rules! rr32 {
+            ($($o:expr),*) => {{
+                self.x(a);
+                self.c.op(&[WRAP]);
+                self.x(b);
+                self.c.op(&[WRAP, $($o),*]);
+                self.set_x(rd);
+            }};
+        }
+        macro_rules! ri32 {
+            ($($o:expr),*) => {{
+                self.x(a);
+                self.c.op(&[WRAP]).i32(imm as i32).op(&[$($o),*]);
+                self.set_x(rd);
+            }};
+        }
+        macro_rules! un {
+            ($($o:expr),*) => {{
+                self.x(a);
+                self.c.op(&[$($o),*]);
+                self.set_x(rd);
+            }};
+        }
+        macro_rules! shadd {
+            ($sh:expr, $uw:expr) => {{
+                self.x(a);
+                if $uw {
+                    self.c.op(&[WRAP, EXT_U]);
+                }
+                self.c.i64($sh).op(&[I64_SHL]);
+                self.x(b);
+                self.c.op(&[I64_ADD]);
+                self.set_x(rd);
+            }};
+        }
+        macro_rules! minmax {
+            ($o:expr) => {{
+                self.x(a);
+                self.x(b);
+                self.x(a);
+                self.x(b);
+                self.c.op(&[$o, SELECT]);
+                self.set_x(rd);
+            }};
+        }
+        // rd = a op (1 << b)
+        macro_rules! bit {
+            ($o:expr, $not:expr) => {{
+                self.x(a);
+                self.c.i64(1);
+                self.x(b);
+                self.c.op(&[I64_SHL]);
+                if $not {
+                    self.c.i64(-1).op(&[I64_XOR]);
+                }
+                self.c.op(&[$o]);
+                self.set_x(rd);
+            }};
+        }
+        macro_rules! fp {
+            (d $o:expr) => {{
+                self.fd(a);
+                self.fd(b);
+                self.c.op(&[$o]);
+                self.put_d(rd);
+            }};
+            (s $o:expr) => {{
+                self.fs(a);
+                self.fs(b);
+                self.c.op(&[$o]);
+                self.put_s(rd);
+            }};
+            (c $o:expr) => {{
+                self.fd(a);
+                self.fd(b);
+                self.c.op(&[$o, EXT_U]);
+                self.set_x(rd);
+            }};
+        }
+
+        match i.op {
+            Op::Nop | Op::Fence | Op::FenceI | Op::J => {}
+            Op::Lui => {
+                self.c.i64(imm);
+                self.set_x(rd);
+            }
+            Op::Auipc | Op::PcRel => {
+                self.pc(here + imm);
+                self.set_x(rd);
+            }
+            Op::LdPcRel => {
+                self.pc(here + imm);
+                self.c.set(A);
+                self.translate(0, 8, false);
+                self.c.tee(T).op(&[I32_EQZ]);
+                self.leave_if(s);
+                self.c.get(T).mem(I64_LOAD, 0);
+                self.set_x(rd);
+            }
+            Op::Jal | Op::JalFar | Op::CallFar => {
+                if x(rd) != 0 {
+                    self.pc((s + len(i)) * 2);
+                    self.set_x(rd);
+                }
+            }
+            Op::Jalr | Op::Ret => {
+                self.x(a);
+                if imm != 0 {
+                    self.c.i64(imm).op(&[I64_ADD]);
+                }
+                self.c.i64(-2).op(&[I64_AND]).set(NPC);
+                if i.op == Op::Jalr && x(rd) != 0 {
+                    self.pc((s + len(i)) * 2);
+                    self.set_x(rd);
+                }
+            }
+            Op::Beq | Op::Bne | Op::Blt | Op::Bge | Op::Bltu | Op::Bgeu => {}
+            Op::BeqFar | Op::BneFar | Op::BltFar | Op::BgeFar | Op::BltuFar | Op::BgeuFar => {}
+            Op::AddiBne => {
+                self.x(rd);
+                self.c.i64(i.imm as u8 as i8 as i64).op(&[I64_ADD]);
+                self.set_x(rd);
+            }
+            Op::SlliSrli => {
+                self.x(a);
+                self.c.i64(imm & 63).op(&[I64_SHL]).i64(imm >> 8).op(&[I64_SHR_U]);
+                self.set_x(rd);
+            }
+
+            Op::Lb | Op::Lh | Op::Lw | Op::Ld | Op::Lbu | Op::Lhu | Op::Lwu => {
+                self.access(n, s, i, groups, member);
+                self.set_x(rd);
+            }
+            Op::Flw => {
+                self.access(n, s, i, groups, member);
+                self.c.i64(-1 << 32).op(&[I64_OR]);
+                self.set_f(rd);
+            }
+            Op::Fld => {
+                self.access(n, s, i, groups, member);
+                self.set_f(rd);
+            }
+            Op::Sb | Op::Sh | Op::Sw | Op::Sd | Op::Fsw | Op::Fsd => self.access(n, s, i, groups, member),
+
+            Op::Addi if a == 0 => {
+                self.c.i64(imm);
+                self.set_x(rd);
+            }
+            Op::Addi if imm == 0 => un!(),
+            Op::Addi => ri!(imm, I64_ADD),
+            Op::Slti => ri!(imm, I64_LT_S, EXT_U),
+            Op::Sltiu => ri!(imm, I64_LT_U, EXT_U),
+            Op::Xori => ri!(imm, I64_XOR),
+            Op::Ori => ri!(imm, I64_OR),
+            Op::Andi => ri!(imm, I64_AND),
+            Op::Slli => ri!(imm, I64_SHL),
+            Op::Srli => ri!(imm, I64_SHR_U),
+            Op::Srai => ri!(imm, I64_SHR_S),
+            Op::Addiw if imm == 0 => un!(I64_EXT32),
+            Op::Addiw => ri32!(I32_ADD, EXT_S),
+            Op::Slliw => ri32!(I32_SHL, EXT_S),
+            Op::Srliw => ri32!(I32_SHR_U, EXT_S),
+            Op::Sraiw => ri32!(I32_SHR_S, EXT_S),
+            Op::SlliUw => {
+                self.x(a);
+                self.c.op(&[WRAP, EXT_U]).i64(imm).op(&[I64_SHL]);
+                self.set_x(rd);
+            }
+
+            Op::Add => rr!(I64_ADD),
+            Op::Sub => rr!(I64_SUB),
+            Op::Sll => rr!(I64_SHL),
+            Op::Slt => rr!(I64_LT_S, EXT_U),
+            Op::Sltu => rr!(I64_LT_U, EXT_U),
+            Op::Xor => rr!(I64_XOR),
+            Op::Srl => rr!(I64_SHR_U),
+            Op::Sra => rr!(I64_SHR_S),
+            Op::Or => rr!(I64_OR),
+            Op::And => rr!(I64_AND),
+            Op::Addw => rr32!(I32_ADD, EXT_S),
+            Op::Subw => rr32!(I32_SUB, EXT_S),
+            Op::Sllw => rr32!(I32_SHL, EXT_S),
+            Op::Srlw => rr32!(I32_SHR_U, EXT_S),
+            Op::Sraw => rr32!(I32_SHR_S, EXT_S),
+            Op::Mul => rr!(I64_MUL),
+            Op::Mulw => rr!(I64_MUL, I64_EXT32),
+            Op::Mulhu | Op::Mulh | Op::Mulhsu => self.mulh(i),
+            Op::Div => {
+                self.x(b);
+                self.c.op(&[I64_EQZ, IF, I64]).i64(-1).op(&[ELSE]);
+                self.x(b);
+                self.c.i64(-1).op(&[I64_EQ, IF, I64]).i64(0);
+                self.x(a);
+                self.c.op(&[I64_SUB, ELSE]);
+                self.x(a);
+                self.x(b);
+                self.c.op(&[I64_DIV_S, END, END]);
+                self.set_x(rd);
+            }
+            Op::Divu | Op::Rem | Op::Remu => {
+                self.x(b);
+                self.c.op(&[I64_EQZ, IF, I64]);
+                if i.op == Op::Divu {
+                    self.c.i64(-1);
+                } else {
+                    self.x(a);
+                }
+                self.c.op(&[ELSE]);
+                self.x(a);
+                self.x(b);
+                self.c.op(&[match i.op {
+                    Op::Divu => I64_DIV_U,
+                    Op::Rem => I64_REM_S,
+                    _ => I64_REM_U,
+                }, END]);
+                self.set_x(rd);
+            }
+            Op::Divw | Op::Remw | Op::Divuw | Op::Remuw => {
+                let signed = matches!(i.op, Op::Divw | Op::Remw);
+                let e: &[u8] = if signed { &[I64_EXT32] } else { &[WRAP, EXT_U] };
+                self.x(b);
+                self.c.op(&[WRAP, I32_EQZ, IF, I64]);
+                if matches!(i.op, Op::Divw | Op::Divuw) {
+                    self.c.i64(-1);
+                } else {
+                    self.x(a);
+                }
+                self.c.op(&[ELSE]);
+                self.x(a);
+                self.c.op(e);
+                self.x(b);
+                self.c.op(e).op(&[match i.op {
+                    Op::Divw => I64_DIV_S,
+                    Op::Divuw => I64_DIV_U,
+                    Op::Remw => I64_REM_S,
+                    _ => I64_REM_U,
+                }, END, I64_EXT32]);
+                self.set_x(rd);
+            }
+
+            Op::AddUw => shadd!(0, true),
+            Op::Sh1add => shadd!(1, false),
+            Op::Sh2add => shadd!(2, false),
+            Op::Sh3add => shadd!(3, false),
+            Op::Sh1addUw => shadd!(1, true),
+            Op::Sh2addUw => shadd!(2, true),
+            Op::Sh3addUw => shadd!(3, true),
+            Op::Andn | Op::Orn => {
+                self.x(a);
+                self.x(b);
+                self.c.i64(-1).op(&[I64_XOR, if i.op == Op::Andn { I64_AND } else { I64_OR }]);
+                self.set_x(rd);
+            }
+            Op::Xnor => {
+                self.x(a);
+                self.x(b);
+                self.c.op(&[I64_XOR]).i64(-1).op(&[I64_XOR]);
+                self.set_x(rd);
+            }
+            Op::Min => minmax!(I64_LT_S),
+            Op::Minu => minmax!(I64_LT_U),
+            Op::Max => minmax!(I64_GE_S),
+            Op::Maxu => minmax!(I64_GE_U),
+            Op::Rol => rr!(I64_ROTL),
+            Op::Ror => rr!(I64_ROTR),
+            Op::Rolw => rr32!(I32_ROTL, EXT_S),
+            Op::Rorw => rr32!(I32_ROTR, EXT_S),
+            Op::Rori => ri!(imm, I64_ROTR),
+            Op::Roriw => ri32!(I32_ROTR, EXT_S),
+            Op::Clz => un!(I64_CLZ),
+            Op::Ctz => un!(I64_CTZ),
+            Op::Cpop => un!(I64_POPCNT),
+            Op::Clzw => un!(WRAP, I32_CLZ, EXT_U),
+            Op::Ctzw => un!(WRAP, I32_CTZ, EXT_U),
+            Op::Cpopw => un!(WRAP, I32_POPCNT, EXT_U),
+            Op::SextB => un!(I64_EXT8),
+            Op::SextH => un!(I64_EXT16),
+            Op::ZextH => ri!(0xffff, I64_AND),
+            Op::Rev8 => {
+                // swap bytes, then halves, then words
+                self.x(a);
+                self.c.set(A);
+                for (sh, m) in [(8, 0x00ff_00ff_00ff_00ff), (16, 0x0000_ffff_0000_ffff)] {
+                    self.c.get(A).i64(sh).op(&[I64_SHR_U]).i64(m).op(&[I64_AND]);
+                    self.c.get(A).i64(m).op(&[I64_AND]).i64(sh).op(&[I64_SHL, I64_OR]).set(A);
+                }
+                self.c.get(A).i64(32).op(&[I64_ROTL]);
+                self.set_x(rd);
+            }
+            Op::OrcB => {
+                let lo = 0x7f7f_7f7f_7f7f_7f7f;
+                self.x(a);
+                self.c.i64(lo).op(&[I64_AND]).i64(lo).op(&[I64_ADD]);
+                self.x(a);
+                self.c.op(&[I64_OR]).i64(!lo).op(&[I64_AND]).i64(7).op(&[I64_SHR_U]).i64(255).op(&[I64_MUL]);
+                self.set_x(rd);
+            }
+            Op::Bclr => bit!(I64_AND, true),
+            Op::Binv => bit!(I64_XOR, false),
+            Op::Bset => bit!(I64_OR, false),
+            Op::Bext => {
+                self.x(a);
+                self.x(b);
+                self.c.op(&[I64_SHR_U]).i64(1).op(&[I64_AND]);
+                self.set_x(rd);
+            }
+            Op::Bclri => ri!(!(1i64 << (imm & 63)), I64_AND),
+            Op::Binvi => ri!(1i64 << (imm & 63), I64_XOR),
+            Op::Bseti => ri!(1i64 << (imm & 63), I64_OR),
+            Op::Bexti => {
+                self.x(a);
+                self.c.i64(imm).op(&[I64_SHR_U]).i64(1).op(&[I64_AND]);
+                self.set_x(rd);
+            }
+            Op::CzeroEqz | Op::CzeroNez => {
+                if i.op == Op::CzeroEqz {
+                    self.c.i64(0);
+                    self.x(a);
+                } else {
+                    self.x(a);
+                    self.c.i64(0);
+                }
+                self.x(b);
+                self.c.op(&[I64_EQZ, SELECT]);
+                self.set_x(rd);
+            }
+
+            Op::FaddD => fp!(d F64_ADD),
+            Op::FsubD => fp!(d F64_SUB),
+            Op::FmulD => fp!(d F64_MUL),
+            Op::FaddS => fp!(s F32_ADD),
+            Op::FsubS => fp!(s F32_SUB),
+            Op::FmulS => fp!(s F32_MUL),
+            Op::FeqD => fp!(c F64_EQ),
+            Op::FltD => fp!(c F64_LT),
+            Op::FleD => fp!(c F64_LE),
+            Op::FmvXD => {
+                self.f(a);
+                self.set_x(rd);
+            }
+            Op::FmvDX => {
+                self.x(a);
+                self.set_f(rd);
+            }
+            Op::FsgnjD => {
+                self.f(a);
+                self.c.i64(i64::MAX).op(&[I64_AND]);
+                self.f(b);
+                self.c.i64(i64::MIN).op(&[I64_AND, I64_OR]);
+                self.set_f(rd);
+            }
+            // The divide-by-zero flag needs care.
+            Op::FdivD | Op::FdivS => {
+                let fmt = if i.op == Op::FdivD { 0x1a00_0053u32 } else { 0x1800_0053 };
+                let word = fmt | (b as u32) << 20 | (a as u32) << 15 | 7 << 12 | (rd as u32) << 7;
+                self.f(b);
+                self.c.i64(1).op(&[I64_SHL, I64_EQZ]);
+                if i.op == Op::FdivS {
+                    self.f(b);
+                    self.c.op(&[WRAP]).i32(1).op(&[I32_SHL, I32_EQZ, I32_OR]);
+                }
+                self.c.op(&[IF, VOID]);
+                self.labels.push(Label::Other);
+                self.slow(s, &Insn { op: Op::Fp, rd, rs1: a, rs2: b, imm: word as i32 });
+                self.labels.pop();
+                self.c.op(&[ELSE]);
+                if i.op == Op::FdivD {
+                    fp!(d F64_DIV);
+                } else {
+                    fp!(s F32_DIV);
+                }
+                self.c.op(&[END]);
+            }
+            Op::VSet | Op::VLoad | Op::VStore | Op::VArith | Op::Csr => self.vector(s, i),
+            Op::Fp if self.fp_inline(s, i.imm as u32) => {}
+            _ => self.slow(s, i),
+        }
+    }
+
+    /// Conversions that are common and exact.
+    fn fp_inline(&mut self, s: i64, word: u32) -> bool {
+        use w::*;
+        let (rd, a, b) = ((word >> 7 & 31) as u8, (word >> 15 & 31) as u8, word >> 20 & 31);
+        let (opc, fmt) = (word >> 2 & 31, word >> 25 & 3);
+        if opc & 0b11100 == 0b10000 && self.fma && fmt < 2 {
+            let (neg_mul, neg_add) = (opc & 2 != 0, matches!(opc & 3, 1 | 3));
+            let double = fmt == 1;
+            for (r, neg) in [(a, neg_mul), (b as u8, false), ((word >> 27) as u8, neg_add)] {
+                if double {
+                    self.fd(r);
+                } else {
+                    self.fs(r);
+                }
+                if neg {
+                    self.c.op(&[if double { F64_NEG } else { F32_NEG }]);
+                }
+                self.c.op(&[0xfd, if double { 0x14 } else { 0x13 }]); // splat
+            }
+            if double {
+                self.c.op(&[0xfd, 0x87, 0x02, 0xfd, 0x21, 0]); // f64x2.relaxed_madd, extract_lane 0
+                self.put_d(rd);
+            } else {
+                self.c.op(&[0xfd, 0x85, 0x02, 0xfd, 0x1f, 0]);
+                self.put_s(rd);
+            }
+            return true;
+        }
+        if opc != 0b10100 {
+            return false;
+        }
+        match (word >> 25, b) {
+            // fcvt.d.w, fcvt.d.wu
+            (0x69, 0 | 1) => {
+                self.x(a);
+                if b == 0 {
+                    self.c.op(&[I64_EXT32, F64_CONVERT_I64_S]);
+                } else {
+                    self.c.op(&[WRAP, EXT_U, F64_CONVERT_I64_U]);
+                }
+                self.put_d(rd);
+            }
+            // fcvt.d.l, fcvt.d.lu
+            (0x69, 2 | 3) => {
+                self.x(a);
+                self.c.op(&[if b == 2 { F64_CONVERT_I64_S } else { F64_CONVERT_I64_U }]);
+                self.put_d(rd);
+            }
+            // fcvt.w.d and fcvt.l.d towards zero; the rest has to set a flag
+            (0x61, 0 | 2) if word >> 12 & 7 == 1 => {
+                let max = if b == 0 { 2147483648.0f64 } else { 9223372036854775808.0 };
+                self.fd(a);
+                self.c.op(&[F64_ABS]).i64(max.to_bits() as i64).op(&[F64_REINTERPRET, F64_LT, IF, VOID]);
+                self.fd(a);
+                self.c.op(&[0xfc, 6]);
+                self.set_x(rd);
+                self.c.op(&[ELSE]);
+                self.labels.push(Label::Other);
+                let i = Insn { op: Op::Fp, rd: 0, rs1: 0, rs2: 0, imm: word as i32 };
+                self.slow(s, &i);
+                self.labels.pop();
+                self.c.op(&[END]);
+            }
+            // fcvt.d.s
+            (0x21, 0) => {
+                self.fs(a);
+                self.c.op(&[F64_PROMOTE]);
+                self.put_d(rd);
+            }
+            // fmv.w.x
+            (0x78, 0) => {
+                self.x(a);
+                self.c.i64(-1 << 32).op(&[I64_OR]);
+                self.set_f(rd);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Run an instruction through the runtime.
+    fn slow(&mut self, s: i64, i: &Insn) {
+        let (r, d) = effects(i);
+        // Also what it writes: it may leave the register alone.
+        self.write_back(r | d);
+        self.c.get(CPU).get(MM).i32(i.imm).i32(i.op as i32).n(w::CALL, F_SLOW);
+        // On a trap the registers are written back once more, unchanged.
+        self.check_then(s, 2, d);
+    }
+
+    fn check_then(&mut self, s: i64, len: i64, reload: u64) {
+        self.c.set(T);
+        for r in 0..64 {
+            if reload >> r & 1 == 1 {
+                self.c.get(CPU).mem(w::I64_LOAD, reg_offset(r)).set(self.local[r] - 1);
+            }
+        }
+        self.c.get(T);
+        self.check(s, len);
+    }
+
+    /// High half of a 64 x 64 bit product.
+    fn mulh(&mut self, i: &Insn) {
+        use w::*;
+        let (a, b) = (i.rs1, i.rs2);
+        let lo = 0xffff_ffff;
+        let part = |c: &mut Self, r: u8, high: bool| {
+            c.x(r);
+            if high {
+                c.c.i64(32).op(&[I64_SHR_U]);
+            } else {
+                c.c.i64(lo).op(&[I64_AND]);
+            }
+        };
+        // A = ll >> 32, B = hl + A, C = lh + low(B), result = hh + (B >> 32) + (C >> 32)
+        part(self, a, false);
+        part(self, b, false);
+        self.c.op(&[I64_MUL]).i64(32).op(&[I64_SHR_U]);
+        part(self, a, true);
+        part(self, b, false);
+        self.c.op(&[I64_MUL, I64_ADD]).set(B);
+        part(self, a, false);
+        part(self, b, true);
+        self.c.op(&[I64_MUL]).get(B).i64(lo).op(&[I64_AND, I64_ADD]).set(C);
+        part(self, a, true);
+        part(self, b, true);
+        self.c.op(&[I64_MUL]).get(B).i64(32).op(&[I64_SHR_U, I64_ADD]).get(C).i64(32).op(&[I64_SHR_U, I64_ADD]);
+        if i.op != Op::Mulhu {
+            self.x(a);
+            self.c.i64(63).op(&[I64_SHR_S]);
+            self.x(b);
+            self.c.op(&[I64_AND, I64_SUB]);
+        }
+        if i.op == Op::Mulh {
+            self.x(b);
+            self.c.i64(63).op(&[I64_SHR_S]);
+            self.x(a);
+            self.c.op(&[I64_AND, I64_SUB]);
+        }
+        self.set_x(i.rd);
+    }
+}
+
+fn reg_offset(r: usize) -> usize {
+    if r < 32 { offset_of!(Cpu, x) + r * 8 } else { offset_of!(Cpu, f) + (r - 32) * 8 }
+}

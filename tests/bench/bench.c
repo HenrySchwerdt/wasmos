@@ -38,7 +38,7 @@ static uint32_t strings(void) {
   for (int r = 0; r < 40; r++) { memcpy(d, b, 1 << 20); for (char *p = d; (p = strchr(p, '\n')); p++) n++; n += strlen(d); }
   free(b); free(d); return n;
 }
-int main(void) {
+static void pass(void) {
   struct { const char *n; uint32_t v; double t; } r[6];
   double t;
 #define RUN(i, name, e) t = now(); r[i].v = e; r[i].t = now() - t; r[i].n = name;
@@ -46,4 +46,8 @@ int main(void) {
   double sum = 0;
   for (int i = 0; i < 6; i++) { printf("%s=%.0f[%08x] ", r[i].n, r[i].t, r[i].v); sum += r[i].t; }
   printf("total=%.0f ms\n", sum);
+}
+// Each pass prints one line; later ones show the speed without the warm-up.
+int main(int argc, char **argv) {
+  for (int n = argc > 1 ? atoi(argv[1]) : 1; n > 0; n--) pass();
 }

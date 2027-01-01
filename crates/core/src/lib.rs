@@ -11,6 +11,7 @@ pub mod frames;
 pub mod fs;
 pub mod insn;
 pub mod interp;
+pub mod jit;
 pub mod kernel;
 pub mod mm;
 pub mod net;

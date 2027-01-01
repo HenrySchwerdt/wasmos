@@ -2,6 +2,18 @@
 // Cloudflare Workers; the platform supplies image loading and TCP.
 
 const te = new TextEncoder();
+// (func (return_call 0))
+const TAIL_CALLS = WebAssembly.validate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11));
+// f64x2.relaxed_madd may round once or twice; only once is a real FMA.
+const FMA = (() => {
+  // prettier-ignore
+  const code = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 8, 1, 96, 3, 124, 124, 124, 1, 124, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0,
+    10, 22, 1, 20, 0, 32, 0, 253, 20, 32, 1, 253, 20, 32, 2, 253, 20, 253, 135, 2, 253, 33, 0, 11);
+  if (!WebAssembly.validate(code)) return false;
+  const { f } = new WebAssembly.Instance(new WebAssembly.Module(code)).exports;
+  const e = 2 ** -30;
+  return f(1 + e, 1 + e, -1 - 2 * e) === e * e;
+})();
 const bytes = (d) => (typeof d === 'string' ? te.encode(d) : d);
 
 export async function gunzip(data) {
@@ -58,6 +70,8 @@ export class VM {
    *                {write(bytes), end(), destroy(), pause(), resume()}; optional
    *   memoryLimit  bytes above which cached image pages are dropped
    *   slice        milliseconds of guest work before the event loop runs
+   *   jit          jumps to a place before it is compiled; 0 interprets only,
+   *                for platforms that cannot compile at run time
    *   turns        scheduler turns per slice, for platforms with a frozen clock
    */
   static async create(options) {
@@ -67,6 +81,7 @@ export class VM {
     const d = await index;
     const r = vm.pass(d, (p, n) => vm.x.boot(p, n, vm.options.memoryLimit));
     if (r !== 0) throw new Error('invalid image index');
+    vm.startJit();
     return vm;
   }
 
@@ -84,13 +99,15 @@ export class VM {
     const map = snapshot.pages;
     all.fill(0);
     for (let i = 0; i < map.length; i++) all.set(data.subarray(i * 4096, (i + 1) * 4096), map[i] * 4096);
+    // The snapshot refers to compiled code of its own instance.
+    vm.startJit();
     for (const pid of snapshot.pids) vm.processes.set(pid, new Process(vm, pid));
     for (const id of snapshot.sockets) vm.x.net_eof(id);
     return vm;
   }
 
   constructor(options) {
-    this.options = { memoryLimit: 1024 * 1024 * 1024, slice: 10, turns: 0xffffffff, ...options };
+    this.options = { memoryLimit: 1024 * 1024 * 1024, slice: 10, jit: 300, turns: 0xffffffff, ...options };
     this.processes = new Map();
     this.sockets = new Map();
     this.pending = new Map();
@@ -125,8 +142,26 @@ export class VM {
         if (close) this.sockets.delete(id);
         close ? s?.destroy() : s?.end();
       },
+      jit: (p, n, size) => {
+        try {
+          const table = this.x.__indirect_function_table;
+          if (table.length < size) table.grow(Math.max(size - table.length, 256));
+          // Linking fills in the table entries.
+          new WebAssembly.Instance(new WebAssembly.Module(mem(p, n)), this.jitImports);
+          return 1;
+        } catch (e) {
+          if (this.options.strict) throw e;
+          return 0;
+        }
+      },
     };
     this.x = new WebAssembly.Instance(this.options.module, { host }).exports;
+  }
+
+  startJit() {
+    const { memory, __indirect_function_table: table, jit_fill: fill, jit_slow: slow, jit_code: code } = this.x;
+    this.jitImports = { e: { memory, table, fill, slow, code } };
+    this.x.jit_enable(this.options.jit, TAIL_CALLS ? 1 : 0, FMA ? 1 : 0, table.length);
   }
 
   /** Copy data into the VM and hand it to `f(pointer, length)`. */
@@ -341,6 +376,8 @@ export class VM {
       guestMemory: this.x.stat(1) * 4096,
       processes: this.x.stat(2),
       chunks: this.x.stat(3),
+      regions: this.x.stat(4),
+      modules: this.x.stat(5),
       wasmMemory: this.x.memory.buffer.byteLength,
     };
   }

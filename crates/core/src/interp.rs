@@ -2,6 +2,7 @@
 
 use crate::frames::pool;
 use crate::insn::{Insn, Op};
+use crate::jit::{self, jit, Jit};
 use crate::mm::{decode_slot, Mm, Trap, CTLB_MASK, TLB_MASK};
 use crate::{fp, vector};
 
@@ -63,8 +64,17 @@ fn canon_s(v: f32) -> u64 {
 }
 
 /// Run until something needs the kernel. `budget` counts taken jumps.
-pub fn run(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exit {
+pub fn run(cpu: &mut Cpu, mm: &mut Mm, budget: i32) -> Exit {
     pool().dead_code.clear();
+    if jit().enabled() {
+        jit().flush();
+        run_loop::<true>(cpu, mm, budget)
+    } else {
+        run_loop::<false>(cpu, mm, budget)
+    }
+}
+
+fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exit {
     unsafe {
         let x = cpu.x.as_mut_ptr();
         let f = cpu.f.as_mut_ptr();
@@ -78,7 +88,7 @@ pub fn run(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exit {
         let mut ip: *const Insn;
         // Home of an instruction that crosses a page, posing as slot 2047 of
         // the page that it starts in.
-        let mut cross = [crate::insn::PAGE_END; 3];
+        let mut cross = [crate::insn::PAGE_END; 5];
 
         macro_rules! goto_pc {
             ($t:expr) => {{
@@ -116,6 +126,9 @@ pub fn run(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exit {
                 if budget < 0 {
                     cpu.pc = pc!();
                     return Exit::Budget;
+                }
+                if JIT {
+                    jit().touch(mm, pva, base, ip);
                 }
             }};
         }
@@ -208,6 +221,9 @@ pub fn run(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exit {
         }
 
         goto_pc!(cpu.pc);
+        if JIT {
+            jit().touch(mm, pva, base, ip);
+        }
 
         loop {
             let i = &*ip;
@@ -219,6 +235,31 @@ pub fn run(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exit {
                 Op::PageEnd => {
                     let t = pc!();
                     goto_pc!(t);
+                    if JIT {
+                        jit().touch(mm, pva, base, ip);
+                    }
+                }
+                Op::Jit => {
+                    mm.stale = false;
+                    budget = jit::call(i.imm, cpu, budget, pva, mm);
+                    if let Some(t) = jit().take_trap() {
+                        return Exit::Trap(t);
+                    }
+                    if budget < 0 {
+                        return Exit::Budget;
+                    }
+                    let from = pc!();
+                    goto_pc!(cpu.pc);
+                    if cpu.pc == from && (*ip).op == Op::Jit && Jit::original(base, (ip as usize - base as usize) / 8).is_memory() {
+                        // It could not do its first memory access. Run that
+                        // instruction from a copy, in the same pose as above.
+                        let n = (ip as usize - base as usize) / 8;
+                        cross[0] = Jit::original(base, n);
+                        base = cross.as_ptr().wrapping_sub(n);
+                        ip = cross.as_ptr();
+                    } else {
+                        jit().touch(mm, pva, base, ip);
+                    }
                 }
                 Op::Cross => {
                     let t = pc!();
@@ -276,6 +317,9 @@ pub fn run(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exit {
                     let rd = i.rd;
                     let l = b;
                     x!(rd) = p + l as u64 / 4;
+                    if JIT {
+                        jit().jumped(ip, t);
+                    }
                     goto_pc!(t);
                     tick!();
                 }
