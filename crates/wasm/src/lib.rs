@@ -265,22 +265,10 @@ pub extern "C" fn jit_export() -> usize {
         o.borrow().len()
     })
 }
-use wasmos_core::{interp::Cpu, mm::Mm};
+
 /// # Safety
 /// Only for compiled code.
 #[no_mangle]
-pub unsafe extern "C" fn jit_fill(mm: *mut Mm, va: u64, last: u64, write: u32) -> usize {
-    wasmos_core::jit::rt_fill(mm, va, last, write)
-}
-/// # Safety
-/// Only for compiled code.
-#[no_mangle]
-pub unsafe extern "C" fn jit_slow(cpu: *mut Cpu, mm: *mut Mm, w: u32, op: u32) -> u32 {
+pub unsafe extern "C" fn jit_slow(cpu: *mut wasmos_core::interp::Cpu, mm: *mut wasmos_core::mm::Mm, w: u32, op: u32) -> u32 {
     wasmos_core::jit::rt_slow(cpu, mm, w, op)
-}
-/// # Safety
-/// Only for compiled code.
-#[no_mangle]
-pub unsafe extern "C" fn jit_code(mm: *mut Mm, va: u64) -> usize {
-    wasmos_core::jit::rt_code(mm, va)
 }

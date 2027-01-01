@@ -26,13 +26,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{offset_of, size_of};
 
 /// Increase it when regions change in a way that `abi` does not notice.
-const VERSION: usize = 1;
+const VERSION: usize = 2;
 /// Instructions per region.
 const MAX_INSNS: usize = 300;
 const MAX_PAGES: usize = 12;
-/// Pages that loops remember, by base register.
+/// Functions up to this many instructions are copied into their callers.
+const SHORT: usize = 40;
+/// Jump targets with less than this part of the threshold are left out.
+const HOT: u16 = 6;
 /// Bytes that a group of accesses covers at most.
 const GROUP: i32 = 1024;
+/// Pages that loops remember, by base register.
 const MAX_SPOTS: usize = 12;
 /// Known return points that a `ret` compares with.
 const MAX_SITES: usize = 8;
@@ -47,6 +51,16 @@ const NO_FUNC: u32 = u32::MAX;
 
 /// Installs a module: its bytes and the table size that it needs.
 pub type Install = fn(&[u8], u32) -> bool;
+
+/// Why a region ended
+#[derive(PartialEq, Eq)]
+pub enum Miss {
+    None,
+    /// It had no translation for memory; now there is one.
+    Filled,
+    /// It wanted to use memory in two pages at once.
+    Crossed,
+}
 
 struct Queued {
     page: u64,
@@ -86,6 +100,9 @@ pub struct Jit {
 }
 
 static mut FLAG: u32 = 0;
+/// Memory that a region had no translation for: address, and its size * 2 + 1
+/// if it will be written, or 0.
+static mut WANTED: (u64, u64) = (0, 0);
 /// Page boundary inside the last range that had no single translation, or 0.
 static mut MISS: u64 = 0;
 /// Entry of the region that returned to the interpreter last.
@@ -415,15 +432,22 @@ impl Jit {
 
     /// Did the last region stop at a memory access without a translation?
     #[inline(always)]
-    pub fn take_miss(&mut self, cpu: &Cpu, mm: &mut Mm) -> bool {
+    pub fn take_miss(&mut self, cpu: &Cpu, mm: &mut Mm) -> Miss {
         unsafe {
+            let (va, what) = WANTED;
+            if what != 0 {
+                WANTED.1 = 0;
+                if fill(mm, va, va.wrapping_add((what >> 1) - 1), what & 1 == 1) {
+                    return Miss::Filled;
+                }
+            }
             if MISS == 0 {
-                return false;
+                return Miss::None;
             }
             let _ = self.missed(cpu, mm, MISS);
             MISS = 0;
         }
-        true
+        Miss::Crossed
     }
 
     /// Learn where groups of accesses cross into another page. If that stays
@@ -511,42 +535,19 @@ fn trapped(t: Trap) {
     unsafe { FLAG = 1 }
 }
 
-/// Host address of a range inside one page, or 0 if that needs more care.
-///
-/// # Safety
-/// Only for compiled code, which passes valid pointers.
-pub unsafe extern "C" fn rt_fill(mm: *mut Mm, va: u64, last: u64, write: u32) -> usize {
+/// Get a translation for a range. False if it crosses pages or traps.
+unsafe fn fill(mm: &mut Mm, va: u64, last: u64, write: bool) -> bool {
     if (va ^ last) >> 12 != 0 {
         MISS = last & !(PAGE as u64 - 1);
-        return 0;
+        return false;
     }
-    let r = if write != 0 {
-        (*mm).wptr(va)
-    } else {
-        (*mm).rptr(va)
-    };
-    match r {
-        // If something became outdated, the region has to end.
-        Ok(p) if pool().dead_code.is_empty() && !(*mm).stale => p as usize,
-        _ => 0,
-    }
-}
-/// Slot table of the page at `va`, or 0.
-///
-/// # Safety
-/// See `rt_fill`.
-pub unsafe extern "C" fn rt_code(mm: *mut Mm, va: u64) -> usize {
-    let e = (*mm).ctlb[((va >> 12) & CTLB_MASK) as usize];
-    if e.tag == va {
-        return e.base as usize;
-    }
-    (*mm).code_page(va).map_or(0, |b| b as usize)
+    if write { mm.wptr(va) } else { mm.rptr(va) }.is_ok()
 }
 /// Instructions without a translation. 0: done, 1: trap, 2: done, but the
 /// running code or translations may be outdated.
 ///
 /// # Safety
-/// See `rt_fill`.
+/// Only for compiled code, which passes valid pointers.
 pub unsafe extern "C" fn rt_slow(cpu: *mut Cpu, mm: *mut Mm, w: u32, op: u32) -> u32 {
     let (cpu, mm) = (&mut *cpu, &mut *mm);
     let r = match op {
@@ -633,13 +634,9 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
 
 mod vec;
 
-const F_FILL: u32 = 0;
-const F_SLOW: u32 = 1;
-const F_CODE: u32 = 2;
-const F_CHAIN: u32 = 3;
-const F_LOOK: u32 = 4;
-const F_LOOK_W: u32 = 5;
-const F_REGION: u32 = 6;
+const F_SLOW: u32 = 0;
+const F_CHAIN: u32 = 1;
+const F_REGION: u32 = 2;
 
 /// All regions of a batch as one module.
 /// `index` tells where they go in the table; without, one after the other from
@@ -647,14 +644,11 @@ const F_REGION: u32 = 6;
 fn module(q: &[&[u8]], index: Option<&[u32]>, tail: bool) -> Vec<u8> {
     use w::{I32, I64};
     let mut m = b"\0asm\x01\0\0\0".to_vec();
-    let mut b = vec![6];
+    let mut b = vec![3];
     for (args, res) in [
         (&[I32, I32, I64, I32][..], I32), // region
         (&[I32, I32, I32, I64], I32),     // chain
-        (&[I32, I64, I64, I32], I32),     // fill
         (&[I32, I32, I32, I32], I32),     // slow
-        (&[I32, I64], I32),               // code
-        (&[I32, I64, I64], I32),          // look
     ] {
         b.push(0x60);
         leb(&mut b, args.len() as u32);
@@ -663,7 +657,7 @@ fn module(q: &[&[u8]], index: Option<&[u32]>, tail: bool) -> Vec<u8> {
     }
     section(&mut m, 1, &b);
 
-    b = vec![5 + index.is_none() as u8];
+    b = vec![3 + index.is_none() as u8];
     let import = |b: &mut Vec<u8>, name: &str, desc: &[u8]| {
         b.extend([1, b'e', name.len() as u8]);
         b.extend_from_slice(name.as_bytes());
@@ -671,17 +665,15 @@ fn module(q: &[&[u8]], index: Option<&[u32]>, tail: bool) -> Vec<u8> {
     };
     import(&mut b, "memory", &[2, 0, 1]);
     import(&mut b, "table", &[1, 0x70, 0, 0]);
-    for (n, t) in [("fill", 2), ("slow", 3), ("code", 4)] {
-        import(&mut b, n, &[0, t]);
-    }
+    import(&mut b, "slow", &[0, 2]);
     if index.is_none() {
         import(&mut b, "base", &[3, I32, 0]);
     }
     section(&mut m, 2, &b);
 
     b.clear();
-    leb(&mut b, q.len() as u32 + 3);
-    b.extend([1, 5, 5]);
+    leb(&mut b, q.len() as u32 + 1);
+    b.push(1);
     b.extend(std::iter::repeat_n(0, q.len()));
     section(&mut m, 3, &b);
 
@@ -704,11 +696,10 @@ fn module(q: &[&[u8]], index: Option<&[u32]>, tail: bool) -> Vec<u8> {
     section(&mut m, 9, &b);
 
     b.clear();
-    leb(&mut b, q.len() as u32 + 3);
-    for c in [chain(tail), look(false), look(true)] {
-        leb(&mut b, c.len() as u32);
-        b.extend_from_slice(&c);
-    }
+    leb(&mut b, q.len() as u32 + 1);
+    let c = chain(tail);
+    leb(&mut b, c.len() as u32);
+    b.extend_from_slice(&c);
     for r in q {
         leb(&mut b, r.len() as u32);
         b.extend_from_slice(r);
@@ -779,21 +770,6 @@ fn chain(tail: bool) -> Vec<u8> {
         c.op(&[RETURN_CALL_INDIRECT, 0, 0, END, END]);
     }
     c.get(budget).op(&[END]);
-    c.0
-}
-
-/// Host address of the range from `va` to `last`, or 0.
-fn look(write: bool) -> Vec<u8> {
-    use w::*;
-    let (mm, va, last, e) = (0, 1, 2, 3);
-    let mut c = Code(vec![1, 1, I32]);
-    let bits = size_of::<TlbEntry>().trailing_zeros();
-    let o = if write { offset_of!(Mm, tlb_w) } else { offset_of!(Mm, tlb_r) };
-    c.get(va).op(&[WRAP]).i32(12 - bits as i32).op(&[I32_SHR_U]).i32((TLB_MASK as i32) << bits).op(&[I32_AND]);
-    c.get(mm).op(&[I32_ADD]).tee(e).mem(I64_LOAD, o + offset_of!(TlbEntry, tag));
-    c.get(last).i64(!4095).op(&[I64_AND, I64_EQ, IF, VOID]);
-    c.get(e).mem(I32_LOAD, o + offset_of!(TlbEntry, add)).get(va).op(&[WRAP, I32_ADD, RETURN, END]);
-    c.get(mm).get(va).get(last).i32(write as i32).n(CALL, F_FILL).op(&[END]);
     c.0
 }
 
@@ -1071,6 +1047,49 @@ impl Compiler<'_> {
         }
     }
 
+    /// Is the function at a slot so short that a copy is better than a call?
+    fn short(&mut self, s: i64) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut work = vec![s];
+        while let Some(mut s) = work.pop() {
+            while seen.insert(s) {
+                if seen.len() > SHORT {
+                    return false;
+                }
+                let Some(i) = self.insn(s) else { break };
+                let next = s + len(&i);
+                match flow(s, &i) {
+                    Flow::Next => s = next,
+                    Flow::Jump(t) => s = t >> 1,
+                    Flow::Cond(t) => {
+                        if self.hot(t >> 1) {
+                            work.push(t >> 1);
+                        }
+                        s = next;
+                    }
+                    Flow::Call(..) => return false,
+                    Flow::Dynamic if i.op == Op::Jalr && i.rd == 1 => return false,
+                    Flow::Dynamic | Flow::Stop => break,
+                }
+            }
+        }
+        true
+    }
+    /// Does a region start at a slot?
+    fn compiled(&mut self, s: i64) -> bool {
+        // SAFETY: as in `insn`
+        self.page(s.div_euclid(SLOTS as i64)).is_some_and(|p| unsafe { (*p).jit.entries.contains_key(&(s.rem_euclid(SLOTS as i64) as u16)) })
+    }
+    /// Do jumps go there often?
+    fn hot(&mut self, s: i64) -> bool {
+        let n = s.rem_euclid(SLOTS as i64) as usize;
+        let Some(p) = self.page(s.div_euclid(SLOTS as i64)) else { return false };
+        // SAFETY: as in `insn`
+        let at = unsafe { &(&(*p).slots)[n] as *const Insn as usize };
+        // Counting starts again when a region is made.
+        jit().heat[(at >> 3) & (HEAT - 1)] >= jit().threshold / HOT || self.compiled(s)
+    }
+
     /// Where the indirect jump at a slot will probably go.
     fn guess(&mut self, s: i64) -> Option<i64> {
         let p = self.page(s.div_euclid(SLOTS as i64))?;
@@ -1146,6 +1165,13 @@ impl Compiler<'_> {
                 code.insert(s, i);
                 let next = s + len(&i);
                 let guess = if i.op == Op::Jalr { self.guess(s) } else { None };
+                // What runs rarely would only make the code larger, and so would
+                // copies of long functions.
+                let include = match flow(s, &i) {
+                    Flow::Cond(t) => self.hot(t >> 1),
+                    Flow::Call(t, _) => self.hot(t >> 1) && (!self.compiled(t >> 1) || self.short(t >> 1)),
+                    _ => true,
+                };
                 let mut lead = |t: i64| {
                     if leaders.insert(t) {
                         work.push_back(t);
@@ -1163,13 +1189,17 @@ impl Compiler<'_> {
                     }
                     Flow::Call(t, back) => {
                         lead(back);
-                        lead(t >> 1);
+                        if include {
+                            lead(t >> 1);
+                        }
                         calls.entry(t >> 1).or_default().push(back);
                         break;
                     }
                     Flow::Cond(t) => {
                         lead(next);
-                        lead(t >> 1);
+                        if include {
+                            lead(t >> 1);
+                        }
                         break;
                     }
                     Flow::Dynamic => {
@@ -1582,17 +1612,16 @@ impl Compiler<'_> {
         // SAFETY: as in `insn`
         let hash = unsafe { (*self.pages[k].1).hash };
         self.c.get(ok).op(&[I32_EQZ, IF, VOID]);
-        // Its entry in the code TLB says where it is, mostly.
+        // Its entry in the code TLB says where it is.
         self.pc(d * PAGE as i64);
         let shift = 12 - size_of::<CTlbEntry>().trailing_zeros();
         let mask = (CTLB_MASK as i32) * size_of::<CTlbEntry>() as i32;
         let o = offset_of!(Mm, ctlb);
         self.c.tee(A).op(&[WRAP]).i32(shift as i32).op(&[I32_SHR_U]).i32(mask).op(&[I32_AND]).get(MM).op(&[I32_ADD]).tee(T);
-        self.c.mem(I64_LOAD, o + offset_of!(CTlbEntry, tag)).get(A).op(&[I64_EQ, IF, I32]);
-        self.c.get(T).mem(I32_LOAD, o + offset_of!(CTlbEntry, base)).op(&[ELSE]);
-        self.c.get(MM).get(A).n(CALL, F_CODE).op(&[END]);
-        // Without a page this compares with what is at a fixed address.
-        self.c.mem(I64_LOAD, offset_of!(CodePage, hash)).i64(hash as i64).op(&[I64_NE, IF, VOID]);
+        self.c.mem(I64_LOAD, o + offset_of!(CTlbEntry, tag)).get(A).op(&[I64_EQ, IF, I64]);
+        self.c.get(T).mem(I32_LOAD, o + offset_of!(CTlbEntry, base)).mem(I64_LOAD, offset_of!(CodePage, hash));
+        self.c.op(&[ELSE]).i64(!hash as i64).op(&[END]);
+        self.c.i64(hash as i64).op(&[I64_NE, IF, VOID]);
         self.labels.extend([Label::Other, Label::Other]);
         self.pc(self.blocks[b].at * 2);
         self.c.set(NPC);
@@ -1856,35 +1885,36 @@ impl Compiler<'_> {
         self.set_f(rd);
     }
 
-    /// Push the host address for `span` bytes at the address in A, or 0.
-    fn translate(&mut self, base: u8, span: i32, write: bool) {
+    /// Push the host address for `span` bytes at the address in A. If it is not
+    /// known, leave so that the interpreter goes on at the slot `miss`; without
+    /// one push 0. Never calls anything: V8 would save all registers for that.
+    fn translate(&mut self, base: u8, span: i32, write: bool, miss: Option<i64>) {
         use w::*;
-        let fun = if write { F_LOOK_W } else { F_LOOK };
-        let spot = self.spots.get(&(base, write)).copied().filter(|_| self.near);
+        let spot = self.spots.get(&(base, write)).copied().filter(|_| self.near && miss.is_some());
         if let Some(s) = spot {
             self.c.get(A).get(s.page).op(&[I64_SUB]).tee(B).i64(4096 - span as i64).op(&[I64_LE_U, IF, I32]);
+            self.labels.push(Label::Other);
             self.c.get(s.host).get(B).op(&[WRAP, I32_ADD, ELSE]);
-        } else if !self.near {
-            self.c.get(MM).get(A).get(A);
-            if span > 1 {
-                self.c.i64(span as i64 - 1).op(&[I64_ADD]);
-            }
-            self.c.n(CALL, fun);
-            return;
+        }
+        let add = self.tlb(span, write);
+        if let Some(s) = miss {
+            self.c.op(&[I32_EQZ, IF, VOID]);
+            self.labels.push(Label::Other);
+            let at = core::ptr::addr_of!(WANTED) as usize as i32;
+            self.c.i32(at).get(A).mem(I64_STORE, 0);
+            self.c.i32(at).i64((span as i64) << 1 | write as i64).mem(I64_STORE, 8);
+            self.c.i64(s * 2).set(OFF);
+            self.trap();
+            self.labels.pop();
+            self.c.op(&[END]).get(T).mem(I32_LOAD, add).get(A).op(&[WRAP, I32_ADD]);
         } else {
-            let add = self.tlb(span, write);
-            self.c.op(&[IF, I32]).get(T).mem(I32_LOAD, add).get(A).op(&[WRAP, I32_ADD, ELSE]);
+            self.c.op(&[IF, I32]).get(T).mem(I32_LOAD, add).get(A).op(&[WRAP, I32_ADD, ELSE]).i32(0).op(&[END]);
         }
-        self.c.get(MM).get(A).get(A);
-        if span > 1 {
-            self.c.i64(span as i64 - 1).op(&[I64_ADD]);
-        }
-        self.c.n(CALL, fun).set(T);
         if let Some(s) = spot {
-            self.c.get(T).op(&[IF, VOID]).get(A).i64(!4095).op(&[I64_AND]).set(s.page);
-            self.c.get(T).i32(!4095).op(&[I32_AND]).set(s.host).op(&[END]);
+            self.c.get(A).i64(!4095).op(&[I64_AND]).set(s.page);
+            self.c.tee(T).i32(!4095).op(&[I32_AND]).set(s.host).get(T).op(&[END]);
+            self.labels.pop();
         }
-        self.c.get(T).op(&[END]);
     }
 
     /// T = address of the TLB entry for the address in A; pushes "hit".
@@ -1923,17 +1953,15 @@ impl Compiler<'_> {
                 let g = &groups[g];
                 if g.first == n {
                     self.address(i.rs1, g.min);
-                    self.translate(i.rs1, g.end - g.min, g.write);
-                    self.c.tee(g.local).op(&[I32_EQZ]);
-                    self.leave_if(s);
+                    self.translate(i.rs1, g.end - g.min, g.write, Some(s));
+                    self.c.set(g.local);
                 }
                 (g.local, i.imm - g.min)
             }
             None => {
                 self.address(i.rs1, i.imm);
-                self.translate(i.rs1, sz, write);
-                self.c.tee(T).op(&[I32_EQZ]);
-                self.leave_if(s);
+                self.translate(i.rs1, sz, write, Some(s));
+                self.c.set(T);
                 (T, 0)
             }
         };
@@ -1953,15 +1981,6 @@ impl Compiler<'_> {
             self.c.i64(imm as i64).op(&[w::I64_ADD]);
         }
         self.c.set(A);
-    }
-
-    /// Let the interpreter run the instruction at `s` if the condition holds.
-    fn leave_if(&mut self, s: i64) {
-        self.c.op(&[w::IF, w::VOID]).i64(s * 2).set(OFF);
-        self.labels.push(Label::Other);
-        self.trap();
-        self.labels.pop();
-        self.c.op(&[w::END]);
     }
 
     /// Consume a result like that of `rt_slow`.
@@ -2091,10 +2110,8 @@ impl Compiler<'_> {
             Op::LdPcRel => {
                 self.pc(here + imm);
                 self.c.set(A);
-                self.translate(0, 8, false);
-                self.c.tee(T).op(&[I32_EQZ]);
-                self.leave_if(s);
-                self.c.get(T).mem(I64_LOAD, 0);
+                self.translate(0, 8, false, Some(s));
+                self.c.mem(I64_LOAD, 0);
                 self.set_x(rd);
             }
             Op::Jal | Op::JalFar | Op::CallFar => {

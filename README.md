@@ -87,6 +87,10 @@ cargo test --profile server -p wasmos-hypervisor
 The first start with `--code` compiles it all, which takes some seconds; the
 cache keeps the machine code (60 MB) for later.
 
+`Vm::export` turns a VM with its running programs into bytes, and
+`Hypervisor::import` continues it, also on another machine that has the same
+version, image and template (`export_template`).
+
 By default, guests can connect to everything that the host reaches, internal
 networks included. Before you run programs of strangers, pass a `connect`
 function that checks addresses. `--cache` directories contain machine code:

@@ -6,6 +6,7 @@ use crate::module::Compiler;
 use crate::net::{self, Connect};
 use crate::scheduler::Scheduler;
 use crate::snapshot::{Snapshot, Template};
+use crate::transfer::{self, Saved};
 use crate::vm::{now_ms, Event, Platform};
 use crate::{vm, Error, Result, Stats};
 use std::collections::{BTreeMap, HashMap};
@@ -437,6 +438,26 @@ impl Machine {
         Ok(())
     }
 
+    /// Its state, and when it wants to go on.
+    async fn copy(&self, hv: &Inner) -> Result<(Snapshot, Option<Instant>)> {
+        let mut life = self.life.lock().await;
+        if let Some(e) = &self.status().failed {
+            return Err(e.clone());
+        }
+        match &mut *life {
+            Life::New => Err(Error::Gone),
+            Life::Asleep(s, timer) => Ok((s.clone(), *timer)),
+            Life::Awake(core) => {
+                let template = hv.find_template(&self.template)?;
+                let copy = move |slot: &mut Option<vm::Vm>| {
+                    let vm = slot.as_mut().ok_or(Error::Gone)?;
+                    Ok((vm.snapshot(&template)?, vm.idle.unwrap_or(Some(Instant::now()))))
+                };
+                core.call(copy).await
+            }
+        }
+    }
+
     /// Wake up when the next timer of a program is due.
     fn plan(self: &Arc<Self>, timer: Option<Instant>) {
         let (Some(t), Some(hv)) = (timer, self.hv.upgrade()) else { return };
@@ -625,27 +646,23 @@ impl Vm {
         let m = &self.0;
         let hv = m.hv.upgrade().ok_or(Error::Gone)?;
         hv.free(name)?;
-        let mut life = m.life.lock().await;
-        if let Some(e) = &m.status().failed {
-            return Err(e.clone());
-        }
-        let (snapshot, timer) = match &mut *life {
-            Life::New => return Err(Error::Gone),
-            Life::Asleep(s, timer) => (s.clone(), *timer),
-            Life::Awake(core) => {
-                let template = hv.find_template(&m.template)?;
-                let copy = move |slot: &mut Option<vm::Vm>| {
-                    let vm = slot.as_mut().ok_or(Error::Gone)?;
-                    Ok((vm.snapshot(&template)?, vm.idle.unwrap_or(Some(Instant::now()))))
-                };
-                core.call(copy).await?
-            }
-        };
+        let (snapshot, timer) = m.copy(&hv).await?;
         let limits = m.status().limits;
         let copy = Machine::new(&hv, name.into(), m.template.clone(), limits, Life::Asleep(snapshot, timer));
         hv.insert(&copy)?;
         copy.plan(timer);
         Ok(Vm(copy))
+    }
+
+    /// The VM as bytes, running programs included, for `Hypervisor::import`.
+    /// Connections are closed in the copy. This one goes on as before; to move
+    /// the VM, do not use it in between and `remove` it afterwards.
+    pub async fn export(&self) -> Result<Vec<u8>> {
+        let hv = self.0.hv.upgrade().ok_or(Error::Gone)?;
+        let (snapshot, timer) = self.0.copy(&hv).await?;
+        let timer = timer.map(|t| t.saturating_duration_since(Instant::now()));
+        let saved = Saved { snapshot, timer, limits: self.0.status().limits };
+        blocking(move || Ok(transfer::write_vm(&saved, hv.engine()?, now_ms()))).await
     }
 
     /// End all programs and forget the VM.
@@ -810,6 +827,50 @@ impl Hypervisor {
         Ok(Vm(m))
     }
 
+    /// A VM from `Vm::export`, also from another machine. Its template has to be
+    /// here under any name; each process makes its own, so copy it once with
+    /// `export_template`. Version and image must be the same.
+    pub async fn import(&self, name: &str, data: Vec<u8>) -> Result<Vm> {
+        let hv = self.inner.clone();
+        hv.free(name)?;
+        let name = name.to_string();
+        let vm = blocking(move || {
+            let mut used = String::new();
+            let find = |id| {
+                let all = hv.templates.lock().unwrap().clone();
+                let (name, t) = all.into_iter().find(|(_, t)| t.id() == id)?;
+                used = name;
+                Some(t)
+            };
+            let Saved { snapshot, timer, limits } = transfer::read_vm(&data, hv.engine()?, now_ms(), find)?;
+            let timer = timer.and_then(|t| Instant::now().checked_add(t));
+            let m = Machine::new(&hv, name, used, limits.check()?, Life::Asleep(snapshot, timer));
+            hv.insert(&m)?;
+            m.plan(timer);
+            Ok(Vm(m))
+        });
+        vm.await
+    }
+
+    /// A template as bytes, for `import_template` on other machines.
+    pub async fn export_template(&self, name: &str) -> Result<Vec<u8>> {
+        let (hv, t) = (self.inner.clone(), self.inner.find_template(name)?);
+        blocking(move || Ok(transfer::write_template(&t, hv.engine()?))).await
+    }
+    pub async fn import_template(&self, name: &str, data: Vec<u8>) -> Result<()> {
+        let (hv, name) = (self.inner.clone(), name.to_string());
+        let import = move || {
+            let t = transfer::read_template(&hv.platform.compiler, hv.engine()?, &data)?;
+            let mut all = hv.templates.lock().unwrap();
+            if all.contains_key(&name) {
+                return Err(Error::Invalid(format!("there is a template {name}")));
+            }
+            all.insert(name, Arc::new(t));
+            Ok(())
+        };
+        blocking(import).await
+    }
+
     pub fn get(&self, name: &str) -> Option<Vm> {
         self.inner.vms.lock().unwrap().get(name).cloned().map(Vm)
     }
@@ -850,6 +911,11 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 impl Inner {
+    /// Stands for everything that the memory of a VM refers to.
+    fn engine(&self) -> Result<u64> {
+        let index = self.platform.image.get("index").map_err(|e| Error::Image(format!("index: {e}")))?;
+        Ok(self.platform.compiler.hash(&[&index]))
+    }
     fn free(&self, name: &str) -> Result<()> {
         let ok = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
         if !(1..=64).contains(&name.len()) || !name.chars().all(ok) {

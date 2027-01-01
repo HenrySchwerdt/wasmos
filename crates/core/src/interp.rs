@@ -2,7 +2,7 @@
 
 use crate::frames::pool;
 use crate::insn::{Insn, Op};
-use crate::jit::{self, jit, Jit};
+use crate::jit::{self, jit, Jit, Miss};
 use crate::mm::{decode_slot, Mm, Trap, CTLB_MASK, TLB_MASK};
 use crate::{fp, vector};
 
@@ -255,14 +255,14 @@ fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exi
                     let from = pc!();
                     let missed = jit().take_miss(cpu, mm);
                     goto_pc!(cpu.pc);
-                    if cpu.pc == from && (*ip).op == Op::Jit && Jit::original(base, (ip as usize - base as usize) / 8).is_memory() {
+                    if missed != Miss::Filled && cpu.pc == from && (*ip).op == Op::Jit && Jit::original(base, (ip as usize - base as usize) / 8).is_memory() {
                         // It could not do its first memory access. Run that
                         // instruction from a copy, in the same pose as above.
                         let n = (ip as usize - base as usize) / 8;
                         cross[0] = Jit::original(base, n);
                         base = cross.as_ptr().wrapping_sub(n);
                         ip = cross.as_ptr();
-                    } else if JIT && !missed {
+                    } else if JIT && missed == Miss::None {
                         jit().touch(mm, pva, base, ip);
                     }
                 }

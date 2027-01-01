@@ -70,7 +70,7 @@ impl ResourceLimiter for Limiter {
 struct Exports {
     memory: Memory,
     table: Table,
-    functions: [(&'static str, Extern); 3],
+    slow: Extern,
 }
 
 struct Env {
@@ -207,7 +207,7 @@ fn link(mut c: impl AsContextMut, e: &Exports, module: &Module, base: Option<Glo
             "base" => base.expect("only for code that was compiled in advance").into(),
             "memory" => e.memory.into(),
             "table" => e.table.into(),
-            name => e.functions.iter().find(|f| f.0 == name).expect("known import").1.clone(),
+            _ => e.slow.clone(),
         })
         .collect();
     Instance::new(&mut c, module, &imports)?;
@@ -288,8 +288,8 @@ impl Vm {
         let export = |s: &mut Store<Env>, name: &str| x.get_export(s, name).ok_or_else(|| Error::Vm(format!("no export {name}")));
         let memory = export(s, "memory")?.into_memory().ok_or_else(|| Error::Vm("no memory".into()))?;
         let table = export(s, "__indirect_function_table")?.into_table().ok_or_else(|| Error::Vm("no table".into()))?;
-        let functions = [("fill", export(s, "jit_fill")?), ("slow", export(s, "jit_slow")?), ("code", export(s, "jit_code")?)];
-        store.data_mut().exports = Some(Exports { memory, table, functions });
+        let slow = export(s, "jit_slow")?;
+        store.data_mut().exports = Some(Exports { memory, table, slow });
         Ok(Vm { store, memory, f, paused: Vec::new(), idle: None })
     }
 

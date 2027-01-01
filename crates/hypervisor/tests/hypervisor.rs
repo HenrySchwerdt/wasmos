@@ -418,3 +418,34 @@ async fn code_compiled_in_advance_works_without_the_jit() {
     o.code = Some(b"\0asm\x01\0\0\0".to_vec());
     assert!(matches!(Hypervisor::new(o).await, Err(Error::Invalid(_))));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vm_moves_to_another_hypervisor() {
+    let _l = alone().await;
+    let (a, b) = (start(1, 200).await, start(1, 200).await);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    a.template("mine", &format!("echo {stamp} > /root/f")).await.unwrap();
+    let vm = a.create(Create { template: Some("mine".into()), ..Create::default() }).unwrap();
+    let script = "x=1; while read y; do x=$x$y; echo $x; done";
+    let p = vm.spawn(["/bin/bash", "-c", script], Spawn::default()).await.unwrap();
+    vm.spawn(["/bin/bash", "-c", "sleep 1; echo late > late"], Spawn::default()).await.unwrap();
+    p.write("2\n").await.unwrap();
+    vm.exec("echo more >> f; sleep 0.1").await.unwrap();
+    let data = vm.export().await.unwrap();
+    assert!(data.len() < 4 * MB, "{} bytes", data.len());
+
+    assert!(b.import("moved", data.clone()).await.is_err_and(|e| e.to_string().contains("template")));
+    b.import_template("theirs", a.export_template("mine").await.unwrap()).await.unwrap();
+    a.close().await;
+    for n in [0, 7, 40, data.len() / 2, data.len() - 1] {
+        assert!(b.import("moved", data[..n].to_vec()).await.is_err());
+    }
+    let vm = b.import("moved", data).await.unwrap();
+    let mut p = vm.attach(p.pid).await.unwrap();
+    p.write("3\n").await.unwrap();
+    assert_eq!(p.output().await.unwrap(), (1, b"123\n".to_vec()));
+    assert_eq!(exec(vm.clone(), "cat f").await.1, format!("{stamp}\nmore\n"));
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(exec(vm, "cat late").await.1, "late\n");
+    b.close().await;
+}

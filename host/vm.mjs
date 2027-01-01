@@ -235,8 +235,8 @@ export class VM {
   }
 
   startJit() {
-    const { memory, __indirect_function_table: table, jit_fill: fill, jit_slow: slow, jit_code: code } = this.x;
-    this.jitImports = { e: { memory, table, fill, slow, code } };
+    const { memory, __indirect_function_table: table, jit_slow: slow } = this.x;
+    this.jitImports = { e: { memory, table, slow } };
     const ready = this.options.code;
     const list = ready && new Uint8Array(WebAssembly.Module.customSections(ready, 'regions')[0]);
     let base = -1;

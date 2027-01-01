@@ -14,6 +14,7 @@ mod module;
 mod net;
 mod scheduler;
 mod snapshot;
+mod transfer;
 mod vm;
 
 pub use hypervisor::{Create, HostInfo, Hypervisor, Info, Limits, Options, Output, Program, Spawn, State, Vm};

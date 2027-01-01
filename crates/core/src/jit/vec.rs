@@ -316,7 +316,7 @@ impl Compiler<'_> {
             self.c.i64(self.vt.unwrap().max() as i64).op(&[I64_EQ, IF, I32]);
         }
         self.address(base, 0);
-        self.translate(base, p.n as i32 * 16, write);
+        self.translate(base, p.n as i32 * 16, write, None);
         if p.guard {
             self.c.op(&[ELSE]).i32(0).op(&[END]);
         }

@@ -4,7 +4,8 @@ use crate::module::Compiler;
 use crate::{Error, Result};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 use wasmtime::{Linker, Memory, Module, Store};
 
 /// Unit of comparison
@@ -21,8 +22,9 @@ pub struct Template {
     pristine: Store<()>,
     memory: Memory,
     /// Clock of the guest when it was made.
-    clock: f64,
-    pids: Vec<i32>,
+    pub clock: f64,
+    pub pids: Vec<i32>,
+    id: OnceLock<u64>,
 }
 
 impl Template {
@@ -36,7 +38,21 @@ impl Template {
         linker.define_unknown_imports_as_traps(&module)?;
         let x = linker.instantiate(&mut pristine, &module)?;
         let memory = x.get_memory(&mut pristine, "memory").ok_or_else(|| Error::Vm("no memory".into()))?;
-        Ok(Self { module, pristine, memory, clock, pids })
+        Ok(Self { module, pristine, memory, clock, pids, id: OnceLock::new() })
+    }
+
+    /// The whole memory
+    pub fn bytes(&self) -> &[u8] {
+        self.memory.data(&self.pristine)
+    }
+
+    /// Hash of the contents
+    pub fn id(&self) -> u64 {
+        *self.id.get_or_init(|| {
+            let mut h = DefaultHasher::new();
+            self.bytes().hash(&mut h);
+            h.finish()
+        })
     }
 
     /// Keep it in a file for other processes. `path` has no extension.
@@ -108,15 +124,31 @@ fn xor(a: &mut [u8], b: &[u8]) {
 
 impl Pages {
     pub fn take(all: &[u8], template: &Template) -> Self {
+        Self::pack(all, written(all), |n| template.page(n))
+    }
+    /// Everything that is not zero
+    pub fn all(all: &[u8]) -> Self {
+        Self::pack(all, vec![0..all.len() / PAGE], |_| &ZERO)
+    }
+
+    pub fn parts(&self) -> (&[u32], &[Box<[u8]>]) {
+        (&self.0.numbers, &self.0.blocks)
+    }
+    pub fn from_parts(numbers: Vec<u32>, blocks: Vec<&[u8]>) -> Option<Self> {
+        let whole = blocks.len() == numbers.len().div_ceil(BLOCK);
+        whole.then(|| Self(Arc::new(Packed { numbers, blocks: blocks.into_iter().map(Into::into).collect() })))
+    }
+
+    fn pack<'a>(all: &'a [u8], ranges: Vec<std::ops::Range<usize>>, base: impl Fn(usize) -> &'a [u8]) -> Self {
         let mut r = Packed::default();
         let mut raw = Vec::with_capacity(BLOCK * PAGE);
         let mut pack = |raw: &mut Vec<u8>| {
             r.blocks.push(lz4_flex::block::compress(raw).into());
             raw.clear();
         };
-        for range in written(all) {
+        for range in ranges {
             for n in range {
-                let (page, base) = (&all[n * PAGE..(n + 1) * PAGE], template.page(n));
+                let (page, base) = (&all[n * PAGE..(n + 1) * PAGE], base(n));
                 if page == base {
                     continue;
                 }
