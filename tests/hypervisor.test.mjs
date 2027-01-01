@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { createHypervisor } from '../host/node.mjs';
+import { createHypervisor, createVM } from '../host/node.mjs';
 
 const MB = 1 << 20;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -108,4 +108,15 @@ test('programs go on after sleep and clone', async () => {
   assert.equal((await vm.exec('echo hi')).stdout, 'hi\n');
   assert.equal((await run).stdout, 'done\n');
   await until(() => copy.programs.size === 0, 'the copy stopped');
+});
+test('compressed files in the image stay as they are', async () => {
+  const hv = await createHypervisor({ threads: 1 });
+  const vm = await hv.create();
+  const r = await vm.exec("find /usr/share -type f -name '*.gz' | xargs gzip -t && echo good", { timeout: 20000 });
+  assert.equal(r.stdout, 'good\n', r.stderr);
+  await hv.close();
+});
+test('image chunks only when they are needed', async () => {
+  const vm = await createVM({ readAhead: 0 });
+  assert.equal((await vm.exec('cat /usr/bin/* | wc -c; exit 3', { timeout: 20000 })).code, 3);
 });

@@ -3,6 +3,8 @@
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import { Worker } from 'node:worker_threads';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -62,6 +64,7 @@ export function nodeOptions({ image = path.join(root, 'image'), wasm = path.join
     module: compiled(wasm),
     ...(code && existsSync(code) && { code: compiled(code) }),
     load: (name) => readFile(path.join(image, `${name}.gz`)),
+    unpack: promisify(gunzip),
     connect,
   };
 }

@@ -28,12 +28,27 @@ pub struct Image {
     pub loaded: u32,
     /// Pages that somebody used.
     touched: Vec<bool>,
-    /// The chunk that arrived last.
-    recent: u32,
+    /// What somebody waited for last.
+    recent: [u32; RECENT],
+    /// Most chunks to load before somebody needs them. Only useful if the host
+    /// loads several at once.
+    pub ahead: u32,
+    /// Places that are read in order, last used first
+    streams: [Stream; 8],
     /// Pages that are part of a template: copies of a VM share them, so
     /// freeing them before a snapshot saves nothing.
     pinned: HashSet<u32>,
 }
+#[derive(Clone, Copy)]
+struct Stream {
+    /// The chunk after the loaded ones
+    end: u32,
+    /// How many were loaded ahead the last time
+    window: u32,
+}
+
+/// Chunks that are not evicted, because somebody waits for them
+const RECENT: usize = 4;
 static mut IMAGE: Option<Image> = None;
 
 pub fn image() -> &'static mut Image {
@@ -45,7 +60,9 @@ pub fn image() -> &'static mut Image {
             requested: HashSet::new(),
             loaded: 0,
             touched: Vec::new(),
-            recent: u32::MAX,
+            recent: [u32::MAX; RECENT],
+            ahead: 0,
+            streams: [Stream { end: 0, window: 0 }; 8],
             pinned: HashSet::new(),
         })
     }
@@ -61,13 +78,64 @@ impl Image {
             self.touched.resize(self.frames.len(), false);
         }
         self.touched[p as usize] = true;
+        // The part that was loaded ahead is in use now.
+        let chunk = p / self.chunk_pages;
+        if let Some(i) = self.streams.iter().position(|s| s.window > 0 && s.end - s.window == chunk) {
+            self.advance(i);
+        }
         Ok(f)
     }
 
+    /// Somebody waits for a chunk.
     pub fn request(&mut self, chunk: u32) {
+        if !self.recent.contains(&chunk) {
+            self.recent.rotate_right(1);
+            self.recent[0] = chunk;
+        }
+        self.load(chunk);
+        self.read_ahead(chunk);
+    }
+
+    fn load(&mut self, chunk: u32) {
         if self.requested.insert(chunk) {
             host().chunk(chunk);
         }
+    }
+
+    /// Whoever needs chunks in order gets more and more of them in advance.
+    fn read_ahead(&mut self, chunk: u32) {
+        if self.ahead == 0 {
+            return;
+        }
+        // Programs skip parts of their files.
+        let near = |s: &Stream| chunk + 1 >= s.end && chunk <= s.end + 1 + s.window / 2;
+        match self.streams.iter().position(near) {
+            Some(i) => {
+                self.streams[i].end = chunk + 1;
+                self.advance(i);
+            }
+            None => {
+                self.streams.rotate_right(1);
+                self.streams[0] = Stream { end: chunk + 1, window: 0 };
+            }
+        }
+    }
+
+    /// Load the next part of a stream.
+    fn advance(&mut self, i: usize) {
+        self.streams[..=i].rotate_right(1);
+        let Stream { end, window } = self.streams[0];
+        // Not at the cost of what is in use.
+        let p = pool();
+        let room = p.limit.saturating_sub(p.used() + p.extra) / 2 / self.chunk_pages as usize;
+        let window = (window * 2).clamp(1, self.ahead).min(room.saturating_sub(self.requested.len()) as u32);
+        for c in end..end + window {
+            // Parts of a chunk may be gone; that only matters to who needs them.
+            if self.frames.get((c * self.chunk_pages) as usize).is_some_and(|f| *f == 0) {
+                self.load(c);
+            }
+        }
+        self.streams[0] = Stream { end: end + window, window };
     }
 
     /// Contents of a chunk arrived. Empty data means that loading failed; the
@@ -84,14 +152,13 @@ impl Image {
                 }
             }
         }
-        self.recent = chunk;
         self.requested.remove(&chunk);
         self.loaded += 1;
         bump();
     }
 
-    /// Free cached pages that no process maps, except those that came last:
-    /// somebody is waiting for them. They can be loaded again.
+    /// Free cached pages that no process maps, except those that somebody
+    /// waited for a moment ago. They can be loaded again.
     pub fn evict(&mut self) -> usize {
         self.evict_except(false)
     }
@@ -112,17 +179,15 @@ impl Image {
 
     /// Before a snapshot of a VM that is not in the middle of loading.
     pub fn evict_unpinned(&mut self) {
-        self.recent = u32::MAX;
+        self.recent = [u32::MAX; RECENT];
         self.evict_except(true);
     }
 
     fn evict_except(&mut self, pinned: bool) -> usize {
         let p = pool();
         let mut n = 0;
-        let keep = (self.recent as usize).saturating_mul(self.chunk_pages as usize);
-        let keep = keep..keep.saturating_add(self.chunk_pages as usize);
         for (i, f) in self.frames.iter_mut().enumerate() {
-            if *f != 0 && !keep.contains(&i) && !(pinned && self.pinned.contains(&(i as u32))) && p.meta(*f).rc == 1 {
+            if *f != 0 && !self.recent.contains(&(i as u32 / self.chunk_pages)) && !(pinned && self.pinned.contains(&(i as u32))) && p.meta(*f).rc == 1 {
                 p.dec(*f);
                 *f = 0;
                 n += 1;

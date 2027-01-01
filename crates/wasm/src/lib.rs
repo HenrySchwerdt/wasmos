@@ -72,6 +72,12 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
     p
 }
 
+/// Load up to so many image chunks before they are needed.
+#[no_mangle]
+pub extern "C" fn read_ahead(chunks: u32) {
+    wasmos_core::fs::image().ahead = chunks;
+}
+
 #[no_mangle]
 pub extern "C" fn boot(ptr: *mut u8, len: usize, memory_limit: u32) -> i32 {
     let d = take(ptr, len);

@@ -18,8 +18,12 @@ const FMA = (() => {
 })();
 const bytes = (d) => (typeof d === 'string' ? te.encode(d) : d);
 
+/** Bytes of an unpacked image chunk, except the last */
+const CHUNK = 256 * 1024;
+
 export async function gunzip(data) {
-  // Some servers already unpack .gz files.
+  // Some servers already unpack .gz files. There can be such files inside.
+  if (data.byteLength === CHUNK) return new Uint8Array(data);
   const head = new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, 2);
   if (head[0] !== 0x1f || head[1] !== 0x8b) return new Uint8Array(data);
   const s = new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -133,12 +137,15 @@ export class VM {
    *   code         WebAssembly.Module with code that was compiled in advance,
    *                see `exportCode`; also works where `jit` must be 0
    *   onidle(ms)   all programs wait, for an event or at most `ms`; optional
+   *   unpack       turns what `load` returns into the contents; gunzip
+   *   readAhead    most image chunks to load before they are needed
    *   turns        scheduler turns per slice, for platforms with a frozen clock
    */
   static async create(options) {
     const vm = new VM(options);
-    const index = gunzip(await options.load('index'));
+    const index = vm.options.unpack(await options.load('index'));
     vm.instantiate();
+    vm.x.read_ahead(vm.options.readAhead);
     const d = await index;
     const r = vm.pass(d, (p, n) => vm.x.boot(p, n, vm.options.memoryLimit));
     if (r !== 0) throw new Error('invalid image index');
@@ -167,6 +174,7 @@ export class VM {
     putPages(all, snapshot.pages, data);
     // The snapshot refers to compiled code of its own instance.
     vm.startJit();
+    vm.x.read_ahead(vm.options.readAhead);
     vm.x.set_memory(vm.options.memoryLimit);
     for (const pid of snapshot.pids) vm.processes.set(pid, new Process(vm, pid));
     for (const id of snapshot.sockets) vm.x.net_eof(id);
@@ -175,7 +183,7 @@ export class VM {
 
   constructor(options) {
     // With code from the start, only what runs long is worth compiling.
-    this.options = { memoryLimit: 1024 * 1024 * 1024, slice: 10, jit: options.code ? 40000 : 4000, turns: 0xffffffff, ...options };
+    this.options = { memoryLimit: 1024 * 1024 * 1024, slice: 10, jit: options.code ? 40000 : 4000, turns: 0xffffffff, unpack: gunzip, readAhead: 16, ...options };
     this.processes = new Map();
     this.sockets = new Map();
     this.pending = new Map();
@@ -275,7 +283,7 @@ export class VM {
     const job = (async () => {
       for (let attempt = 0; ; attempt++) {
         try {
-          return await gunzip(await this.options.load(String(id)));
+          return await this.options.unpack(await this.options.load(String(id)));
         } catch (e) {
           if (attempt === 3) throw e;
           await new Promise((r) => setTimeout(r, 100 << attempt));
