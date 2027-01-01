@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/cli", "crates/wasm"]
+members = ["crates/core", "crates/cli", "crates/wasm", "crates/hypervisor"]
+# Leaves out the hypervisor, which needs wasmtime.
+default-members = ["crates/core", "crates/cli", "crates/wasm"]
 
 [profile.release]
 opt-level = 3
@@ -8,3 +10,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = false
+
+[profile.server]
+inherits = "release"
+lto = false
+codegen-units = 16
+panic = "unwind"

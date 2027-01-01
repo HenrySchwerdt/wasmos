@@ -54,6 +54,23 @@ process; nothing is stored on disk.
 Copies of a VM get different random numbers from the kernel (`/dev/urandom`), but
 a shell that was already running continues with the same `$RANDOM` sequence.
 
+### On servers, without JavaScript
+
+`crates/hypervisor` does the same in Rust with wasmtime. Templates are mapped
+copy-on-write, so new VMs start faster and share memory.
+
+```bash
+npm run build   # makes wasmos.wasm and image/
+cargo build --profile server -p wasmos-hypervisor
+target/server/wasmos-hypervisor run uname -a
+cargo test --profile server -p wasmos-hypervisor
+```
+
+By default, guests can connect to everything that the host reaches, internal
+networks included. Before you run programs of strangers, pass a `connect`
+function that checks addresses. `--cache` directories contain machine code:
+nobody else may be able to write there.
+
 ## Browser
 
 `npm run build` writes a static site to `dist/`. The workflow in
@@ -94,6 +111,7 @@ the token can open TCP connections through the Worker.
 | `crates/core` | CPU, memory, file system, processes, system calls |
 | `crates/cli` | Image builder and a native runner for development (no network) |
 | `crates/wasm` | WebAssembly interface |
+| `crates/hypervisor` | Hypervisor for servers, with wasmtime |
 | `host` | JavaScript host (`vm.mjs`), hypervisor and Node front end |
 | `web`, `worker` | Browser page, Cloudflare Worker |
 | `tests/isa` | Compares about 3900 instruction cases with QEMU; `WASMOS_JIT=1` compiles everything |

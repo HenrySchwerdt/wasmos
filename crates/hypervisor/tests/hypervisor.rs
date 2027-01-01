@@ -1,0 +1,398 @@
+//! The same as tests/hypervisor.test.mjs, and what only exists here.
+//! Needs the wasm32 build and the image; WASMOS_WASM names another build.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Mutex, MutexGuard};
+use tokio::time::sleep;
+use wasmos_hypervisor::{directory, Create, Error, Hypervisor, Limits, Options, Spawn, State, Stream, Vm};
+
+const MB: usize = 1 << 20;
+const SPIN: [&str; 3] = ["/bin/bash", "-c", "while :; do :; done"];
+
+/// Tests that measure time cannot share the CPU.
+async fn alone() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::const_new(());
+    LOCK.lock().await
+}
+
+fn options(threads: usize, idle: u64) -> Options {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wasm = std::env::var_os("WASMOS_WASM").map_or(root.join("target/wasm32-unknown-unknown/release/wasmos.wasm"), PathBuf::from);
+    let wasm = std::fs::read(&wasm).unwrap_or_else(|e| panic!("{}: {e}", wasm.display()));
+    let mut o = Options::new(wasm, directory(root.join("image")));
+    o.threads = threads;
+    o.idle = Duration::from_millis(idle);
+    o.cache = Some(env!("CARGO_TARGET_TMPDIR").into());
+    o
+}
+async fn start(threads: usize, idle: u64) -> Hypervisor {
+    Hypervisor::new(options(threads, idle)).await.unwrap()
+}
+fn create(hv: &Hypervisor, name: &str, limits: Limits) -> Vm {
+    hv.create(Create { name: (!name.is_empty()).then(|| name.into()), limits, ..Create::default() }).unwrap()
+}
+fn new(hv: &Hypervisor) -> Vm {
+    create(hv, "", Limits::default())
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(15);
+    while !f() {
+        assert!(Instant::now() < end, "{what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+async fn all<T: Send + 'static>(f: impl IntoIterator<Item = impl Future<Output = T> + Send + 'static>) -> Vec<T> {
+    let tasks: Vec<_> = f.into_iter().map(tokio::spawn).collect();
+    let mut r = Vec::new();
+    for t in tasks {
+        r.push(t.await.unwrap());
+    }
+    r
+}
+/// Owns the VM so that it can run as a task.
+async fn exec(vm: Vm, command: impl Into<String>) -> (i32, String) {
+    let r = vm.exec(&command.into()).await.unwrap();
+    (r.code, r.text())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vms_are_separate_and_share_nothing() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    let (a, b) = (new(&hv), new(&hv));
+    a.write_file("/root/f", "a", 0o644).await.unwrap();
+    let r = all([exec(a.clone(), "cat f"), exec(b, "cat f")]).await;
+    assert_eq!(r, [(0, "a".into()), (1, String::new())]);
+    assert_eq!(a.read_file("/root/f").await.unwrap(), b"a");
+    assert!(matches!(a.read_file("/root/g").await, Err(Error::Errno(_, 2))));
+    assert!(matches!(a.spawn(["/bin/nothing"], Spawn::default()).await, Err(Error::Errno(_, 2))));
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_vm_sleeps_in_little_memory_and_wakes_up_with_its_programs() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    let vm = create(&hv, "idle", Limits::default());
+    let mut p = vm.spawn(["/bin/bash", "-c", "x=42; while read y; do echo $x$y; done"], Spawn::default()).await.unwrap();
+    for word in ["a", "b"] {
+        until("does not sleep", || vm.info().state == State::Asleep).await;
+        assert!(vm.info().host_memory < MB, "{} bytes", vm.info().host_memory);
+        p.write(format!("{word}\n")).await.unwrap();
+        let (stream, d) = p.output().await.unwrap();
+        assert_eq!((stream, d), (1, format!("42{word}\n").into_bytes()));
+    }
+    p.close_input().await.unwrap();
+    assert_eq!(p.wait().await.unwrap(), 0);
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timer_wakes_a_sleeping_vm_on_time() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    let vm = new(&hv);
+    let began = Instant::now();
+    let r = tokio::spawn(exec(vm.clone(), "a=$(date +%s%N); sleep 2; b=$(date +%s%N); echo $(((b - a) / 1000000))"));
+    until("does not sleep", || vm.info().state == State::Asleep).await;
+    let (_, inside) = r.await.unwrap();
+    let ms = began.elapsed().as_millis();
+    assert!((2000..3000).contains(&ms), "{ms} ms outside");
+    let ms: u32 = inside.trim().parse().unwrap();
+    assert!((2000..3000).contains(&ms), "{ms} ms inside");
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clones_continue_independently() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    let vm = create(&hv, "first", Limits::default());
+    vm.exec("echo 1 > f").await.unwrap();
+    let copy = vm.clone_as("second").await.unwrap();
+    all([exec(vm.clone(), "echo 2 >> f"), exec(copy.clone(), "echo 3 >> f")]).await;
+    assert_eq!(exec(vm.clone(), "cat f").await.1, "1\n2\n");
+    assert_eq!(exec(copy.clone(), "cat f").await.1, "1\n3\n");
+    assert!(vm.clone_as("second").await.is_err_and(|e| e.to_string().contains("there is a VM")));
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clone_has_the_running_programs() {
+    let _l = alone().await;
+    let hv = start(2, 60000).await;
+    let vm = new(&hv);
+    let mut p = vm.spawn(["/bin/bash", "-c", "x=1; while read y; do x=$x$y; echo $x; done"], Spawn::default()).await.unwrap();
+    p.write("2\n").await.unwrap();
+    assert_eq!(p.output().await.unwrap().1, b"12\n");
+    let copy = vm.clone_as("copy").await.unwrap();
+    assert_eq!(vm.info().state, State::Awake);
+    let mut q = copy.attach(p.pid).await.unwrap();
+    q.write("3\n").await.unwrap();
+    p.write("4\n").await.unwrap();
+    assert_eq!(q.output().await.unwrap().1, b"123\n");
+    assert_eq!(p.output().await.unwrap().1, b"124\n");
+    p.kill(9).await.unwrap();
+    assert_eq!(p.wait().await.unwrap(), 137);
+    copy.remove().await;
+    assert!(matches!(q.wait().await, Err(Error::Gone)));
+    assert!(copy.exec("true").await.is_err());
+    // The name is free again.
+    vm.clone_as("copy").await.unwrap();
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_survive_many_sleeps() {
+    let _l = alone().await;
+    let hv = start(2, 60000).await;
+    let vm = new(&hv);
+    let sum = exec(vm.clone(), "head -c 30M /dev/urandom > f; sha256sum f").await;
+    for i in 0..5 {
+        vm.sleep().await.unwrap();
+        assert_eq!(vm.info().state, State::Asleep);
+        // Some compiled code, and pages that become free
+        assert_eq!(exec(vm.clone(), format!("seq 20000 > g{i}; rm g{i}; sha256sum f")).await, sum);
+    }
+    let copy = vm.clone_as("copy").await.unwrap();
+    vm.remove().await;
+    assert_eq!(exec(copy, "sha256sum f").await, sum);
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_limit() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    let vm = create(&hv, "", Limits { memory: 64 * MB, ..Limits::default() });
+    let r = exec(vm.clone(), r#"head -c 200M /dev/zero > f; echo $?; rm f; x=$(head -c 200M /dev/zero | tr "\0" a)"#).await;
+    assert_eq!(r, (137, "1\n".into()));
+    assert_eq!(exec(vm.clone(), "echo ok").await.1, "ok\n");
+    vm.set_limits(Limits { memory: 128 * MB, ..Limits::default() }).await.unwrap();
+    assert_eq!(exec(vm.clone(), "head -c 80M /dev/zero > f; echo $?").await.1, "0\n");
+    assert!(vm.set_limits(Limits { cpus: 2.0, ..Limits::default() }).await.is_err());
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cpu_time_follows_weights_and_limits() {
+    let _l = alone().await;
+    let hv = start(1, 2000).await;
+    let d = Limits::default();
+    let vms = [Limits { weight: 1.0, ..d }, Limits { weight: 3.0, ..d }, Limits { cpus: 0.1, ..d }].map(|l| create(&hv, "", l));
+    for v in &vms {
+        v.spawn(SPIN, Spawn::default()).await.unwrap();
+    }
+    sleep(Duration::from_millis(1500)).await;
+    let cpu = || vms.iter().map(|v| v.info().cpu.as_secs_f64() * 1e3).collect::<Vec<_>>();
+    let before = cpu();
+    sleep(Duration::from_millis(3000)).await;
+    let used: Vec<f64> = cpu().iter().zip(before).map(|(a, b)| a - b).collect();
+    let ratio = used[1] / used[0];
+    assert!((2.3..3.9).contains(&ratio), "weights: {used:?}");
+    assert!((150.0..450.0).contains(&used[2]), "limit: {used:?}");
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_vms_spread_over_the_threads() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    let vms = [new(&hv), new(&hv)];
+    for v in &vms {
+        v.spawn(SPIN, Spawn::default()).await.unwrap();
+    }
+    until("not spread", || vms.iter().all(|v| v.info().load > 0.7)).await;
+    // Others still get their turn.
+    let t = Instant::now();
+    assert_eq!(exec(new(&hv), "echo ok").await.1, "ok\n");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_vms_than_memory() {
+    let _l = alone().await;
+    let mut o = options(2, 60000);
+    o.memory = 8 * MB;
+    let hv = Hypervisor::new(o).await.unwrap();
+    let vms: Vec<_> = (0..20).map(|_| new(&hv)).collect();
+    let numbers: Vec<_> = (0..20).map(|i| (0, format!("{i}\n"))).collect();
+    let r = all(vms.iter().enumerate().map(|(i, v)| exec(v.clone(), format!("echo {i} > f; cat f")))).await;
+    assert_eq!(r, numbers);
+    assert!(hv.info().vms.iter().any(|v| v.state == State::Asleep));
+    let r = all(vms.iter().map(|v| exec(v.clone(), "cat f"))).await;
+    assert_eq!(r, numbers);
+    assert!(hv.info().awake <= 12 * MB, "{}", hv.info().awake);
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn templates() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    // Another text each time, so that it is not in the cache.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    hv.template("mine", &format!("echo {stamp} > /root/f")).await.unwrap();
+    assert!(hv.template("mine", "").await.is_err());
+    assert!(hv.template("bad", "exit 3").await.is_err_and(|e| e.to_string().contains("ended with 3")));
+    let create = || Create { template: Some("mine".into()), ..Create::default() };
+    assert_eq!(exec(hv.create(create()).unwrap(), "cat f").await.1, format!("{stamp}\n"));
+    assert_eq!(exec(new(&hv), "cat f").await.0, 1);
+    hv.close().await;
+    // This time it comes from a file.
+    let hv = start(2, 200).await;
+    hv.template("mine", &format!("echo {stamp} > /root/f")).await.unwrap();
+    assert_eq!(exec(hv.create(create()).unwrap(), "cat f").await.1, format!("{stamp}\n"));
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_output_and_timeout() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    let vm = new(&hv);
+    let big: Vec<u8> = (0..20_000_000u32).map(|i| (i ^ i >> 9) as u8).collect();
+    let r = vm.exec_with(["/bin/cat"], Spawn { stdin: Some(big.clone()), ..Spawn::default() }).await.unwrap();
+    assert!(r.stdout == big);
+    let env = vec![("A".into(), "b c".into())];
+    let r = vm.exec_with(["/bin/bash", "-c", "echo $A; pwd; echo e >&2; exit 7"], Spawn { env, cwd: "/tmp".into(), ..Spawn::default() });
+    let r = r.await.unwrap();
+    assert_eq!((r.code, r.text().as_str(), &r.stderr[..]), (7, "b c\n/tmp\n", &b"e\n"[..]));
+    let r = vm.exec_with(["/bin/sleep", "100"], Spawn { timeout: Some(Duration::from_millis(300)), ..Spawn::default() }).await.unwrap();
+    assert!(r.timed_out && r.code == 137);
+    let mut p = vm.spawn(["/bin/bash", "-c", "stty size; read; stty size"], Spawn { tty: Some((30, 100)), ..Spawn::default() }).await.unwrap();
+    assert_eq!(p.output().await.unwrap().1, b"30 100\r\n");
+    p.resize(40, 120).await.unwrap();
+    p.write("\n").await.unwrap();
+    let mut out = Vec::new();
+    while let Some((_, d)) = p.output().await {
+        out.extend(d);
+    }
+    assert!(String::from_utf8_lossy(&out).contains("40 120"), "{out:?}");
+    hv.close().await;
+}
+
+/// Output that nobody takes stops the VM instead of filling memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_waits_for_the_reader() {
+    let _l = alone().await;
+    let hv = start(2, 200).await;
+    let vm = new(&hv);
+    let mut p = vm.spawn(["/bin/bash", "-c", "head -c 100M /dev/zero"], Spawn::default()).await.unwrap();
+    until("does not start", || vm.info().load > 0.0).await;
+    until("does not stop", || vm.info().load == 0.0).await;
+    let mut n = 0;
+    while let Some((_, d)) = p.output().await {
+        n += d.len();
+    }
+    assert_eq!(n, 100 * MB);
+    assert_eq!(p.wait().await.unwrap(), 0);
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections() {
+    let _l = alone().await;
+    let mut o = options(2, 100);
+    // A server in this process: says who was asked for, then echoes.
+    o.connect = Some(Arc::new(|host, port| {
+        Box::pin(async move {
+            if host != "10.0.0.1" {
+                return Err(std::io::ErrorKind::ConnectionRefused.into());
+            }
+            let (guest, mut s) = tokio::io::duplex(1 << 16);
+            tokio::spawn(async move {
+                s.write_all(format!("{host} {port}\n").as_bytes()).await?;
+                let mut buf = vec![0; 1 << 16];
+                while let n @ 1.. = s.read(&mut buf).await? {
+                    s.write_all(&buf[..n]).await?;
+                }
+                s.write_all(b"end\n").await?;
+                s.shutdown().await
+            });
+            Ok(Box::new(guest) as Box<dyn Stream>)
+        })
+    }));
+    let hv = Hypervisor::new(o).await.unwrap();
+    let vm = new(&hv);
+    let r = exec(vm.clone(), "exec 3<>/dev/tcp/10.0.0.1/81; read a <&3; echo hello >&3; read b <&3; echo $a $b").await;
+    assert_eq!(r, (0, "10.0.0.1 81 hello\n".into()));
+    assert_ne!(exec(vm.clone(), "exec 3<>/dev/tcp/10.0.0.2/81").await.0, 0);
+    // More than the buffers on the way hold
+    let open = "exec 3<>/dev/tcp/10.0.0.1/81; read a <&3; ";
+    let r = exec(vm.clone(), format!("{open} head -c 30M /dev/zero >&3 & head -c 30M <&3 | wc -c")).await;
+    assert_eq!(r, (0, format!("{}\n", 30 * MB)));
+    // The guest never reads, so the server stops to read as well.
+    let r = exec(vm.clone(), format!("{open} head -c 200M /dev/zero >&3; echo $a")).await;
+    assert_eq!(r, (0, "10.0.0.1 81\n".into()));
+    assert_eq!(exec(vm.clone(), "echo ok").await.1, "ok\n");
+    // A VM with a connection stays awake; after `sleep` it looks closed.
+    let mut p = vm.spawn(["/bin/bash", "-c", "exec 3<>/dev/tcp/10.0.0.1/81; read a <&3; echo $a; read b <&3; echo $?"], Spawn::default()).await.unwrap();
+    assert_eq!(p.output().await.unwrap().1, b"10.0.0.1 81\n");
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(vm.info().state, State::Awake);
+    vm.sleep().await.unwrap();
+    assert_eq!(vm.info().state, State::Asleep);
+    p.write("\n").await.unwrap();
+    assert_eq!(p.output().await.unwrap().1, b"1\n");
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_image_ends_only_the_vm() {
+    let _l = alone().await;
+    let mut o = options(2, 200);
+    let load = o.image.clone();
+    // More than the template has loaded already
+    o.cache = None;
+    o.setup = String::new();
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b = broken.clone();
+    o.image = Arc::new(move |name| match b.load(std::sync::atomic::Ordering::Relaxed) {
+        true => Err(std::io::ErrorKind::NotFound.into()),
+        false => load(name),
+    });
+    let hv = Hypervisor::new(o).await.unwrap();
+    let (a, b) = (new(&hv), new(&hv));
+    broken.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(a.exec("echo").await, Err(Error::Image(_))));
+    assert_eq!(a.info().state, State::Failed);
+    assert!(a.exec("echo").await.is_err());
+    broken.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(exec(b, "echo ok").await.1, "ok\n");
+    hv.close().await;
+}
+
+/// Whatever is under way when a VM goes away gets an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_ends_calls() {
+    let _l = alone().await;
+    let hv = start(2, 5).await;
+    for i in 0..60 {
+        let vm = new(&hv);
+        let calls: Vec<_> = (0..4).map(|_| tokio::spawn({ let vm = vm.clone(); async move { vm.exec("echo; sleep 0.01; echo").await.is_ok() } })).collect();
+        sleep(Duration::from_millis(i % 20)).await;
+        vm.remove().await;
+        for c in calls {
+            tokio::time::timeout(Duration::from_secs(5), c).await.expect("no answer").unwrap();
+        }
+    }
+    assert_eq!(hv.info().awake, 0);
+    let vms: Vec<_> = (0..4).map(|_| new(&hv)).collect();
+    let calls: Vec<_> = vms.iter().map(|v| tokio::spawn(exec_result(v.clone()))).collect();
+    sleep(Duration::from_millis(5)).await;
+    hv.close().await;
+    for c in calls {
+        let r = tokio::time::timeout(Duration::from_secs(5), c).await.expect("no answer").unwrap();
+        assert!(matches!(r, Err(Error::Gone)), "{r:?}");
+    }
+}
+async fn exec_result(vm: Vm) -> wasmos_hypervisor::Result<wasmos_hypervisor::Output> {
+    vm.exec("sleep 100").await
+}
