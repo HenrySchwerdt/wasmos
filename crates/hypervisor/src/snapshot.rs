@@ -44,6 +44,7 @@ impl Template {
         let io = |e: std::io::Error| Error::Vm(format!("cannot save {}: {e}", path.display()));
         let pids: Vec<_> = self.pids.iter().map(|p| p.to_string()).collect();
         let state = format!("{} {}", self.clock, pids.join(" "));
+        std::fs::create_dir_all(path.parent().expect("it is in a directory")).map_err(io)?;
         // Files appear complete and never change. The small one comes last.
         for (ext, d) in [("cwasm", self.module.serialize()?), ("state", state.into_bytes())] {
             static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -212,7 +213,7 @@ mod tests {
 
     #[test]
     fn page_tables_tell_all_changes() {
-        let compiler = Compiler::new(WASM.to_vec()).unwrap();
+        let compiler = Compiler::new(WASM.to_vec(), None, None).unwrap();
         let mut image = vec![0; 64 * 65536];
         for n in (3..900).filter(|n| n % 7 != 0) {
             image[n * PAGE + n] = n as u8 | 1;

@@ -27,6 +27,24 @@ const vm = await createVM();
 const { code, stdout } = await vm.exec('uname -a', { timeout: 10000 });
 ```
 
+### Code compiled in advance
+
+The build records what common Ubuntu programs run, as one WebAssembly module
+(`code.wasm`). VMs then start with fast code, and all VMs of a process share it.
+It knows code pages by a hash of their contents, so it also fits the same
+programs in other images; where a program stays for long, the JIT still makes
+its own. For other programs, record them with a script that runs them:
+
+```bash
+node scripts/precompile.mjs image my-code.wasm my-commands.sh
+```
+
+```js
+const vm = await createVM({ code: 'my-code.wasm' });
+```
+
+It belongs to one build of `wasmos.wasm`; others refuse it or ignore it.
+
 `vm.snapshot()` copies a VM with its running programs; `VM.restore()` starts
 any number of copies from it.
 
@@ -62,9 +80,12 @@ copy-on-write, so new VMs start faster and share memory.
 ```bash
 npm run build   # makes wasmos.wasm and image/
 cargo build --profile server -p wasmos-hypervisor
-target/server/wasmos-hypervisor run uname -a
+target/server/wasmos-hypervisor --cache cache --code dist/code.wasm run uname -a
 cargo test --profile server -p wasmos-hypervisor
 ```
+
+The first start with `--code` compiles it all, which takes some seconds; the
+cache keeps the machine code (60 MB) for later.
 
 By default, guests can connect to everything that the host reaches, internal
 networks included. Before you run programs of strangers, pass a `connect`
@@ -104,8 +125,8 @@ the token can open TCP connections through the Worker.
   than native x86 in `tests/bench` and gzip, 10 to 30 times slower in perl and
   bash, and more where native programs use special CPU instructions (sha256).
 - No JIT on Cloudflare Workers, which cannot compile WebAssembly at run time.
-  The interpreter there is 2 to 6 times slower. `jit: 0` turns the JIT off
-  elsewhere.
+  Only code compiled in advance is fast there; the interpreter is 2 to 6 times
+  slower. `jit: 0` turns the JIT off elsewhere.
 - One CPU core per VM. No kernel modules, containers, GPU or systemd services.
 - Outgoing TCP and DNS only.
 - Files live in memory; use snapshots to keep them.

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use wasmos_hypervisor::{directory, Create, Hypervisor, Options, Spawn};
 
-const USAGE: &str = "usage: wasmos-hypervisor [--wasm FILE] [--image DIR] [--threads N] [--jit N] [--cache DIR] COMMAND
+const USAGE: &str = "usage: wasmos-hypervisor [--wasm FILE] [--image DIR] [--threads N] [--jit N] [--code FILE] [--cache DIR] COMMAND
   run [--put GUEST=HOST]... [PROGRAM [ARG...]]   run a program in a fresh VM; a shell if none is given
   bench [VMS]                                    measure start, clone, sleep and speed";
 
@@ -28,7 +28,7 @@ async fn start() -> Result<i32> {
     let mut args = std::env::args().skip(1).peekable();
     let mut wasm = PathBuf::from("target/wasm32-unknown-unknown/release/wasmos.wasm");
     let mut image = PathBuf::from("image");
-    let (mut threads, mut jit, mut cache) = (None, None, None);
+    let (mut threads, mut jit, mut ready, mut cache) = (None, None, None, None);
     let command = loop {
         let Some(a) = args.next() else { return Err(USAGE.into()) };
         let mut value = || args.next().ok_or(format!("{a} needs a value"));
@@ -37,6 +37,7 @@ async fn start() -> Result<i32> {
             "--image" => image = value()?.into(),
             "--threads" => threads = Some(value()?.parse()?),
             "--jit" => jit = Some(value()?.parse()?),
+            "--code" => ready = Some(std::fs::read(value()?)?),
             "--cache" => cache = Some(PathBuf::from(value()?)),
             _ => break a,
         }
@@ -45,6 +46,7 @@ async fn start() -> Result<i32> {
     let mut options = Options::new(code, directory(image));
     options.threads = threads.unwrap_or(options.threads);
     options.cache = cache;
+    options.code = ready;
     options.jit = jit.unwrap_or(options.jit);
     match command.as_str() {
         "run" => {

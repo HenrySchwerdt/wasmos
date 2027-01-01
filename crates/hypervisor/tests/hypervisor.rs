@@ -396,3 +396,25 @@ async fn removal_ends_calls() {
 async fn exec_result(vm: Vm) -> wasmos_hypervisor::Result<wasmos_hypervisor::Output> {
     vm.exec("sleep 100").await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_compiled_in_advance_works_without_the_jit() {
+    let _l = alone().await;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let file = root.join("target/wasm32-unknown-unknown/release/code.wasm");
+    let code = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    for _ in 0..2 {
+        let mut o = options(2, 200);
+        (o.code, o.jit) = (Some(code.clone()), 0);
+        // The second time it comes from the cache.
+        let hv = Hypervisor::new(o).await.unwrap();
+        let vm = new(&hv);
+        assert_eq!(exec(vm.clone(), "for i in {1..500}; do ((s += i)); done; echo $s").await, (0, "125250\n".into()));
+        until("does not sleep", || vm.info().state == State::Asleep).await;
+        assert_eq!(exec(vm, "seq 2000 | sort -rn | head -1").await, (0, "2000\n".into()));
+        hv.close().await;
+    }
+    let mut o = options(1, 200);
+    o.code = Some(b"\0asm\x01\0\0\0".to_vec());
+    assert!(matches!(Hypervisor::new(o).await, Err(Error::Invalid(_))));
+}

@@ -1,6 +1,7 @@
 // Cloudflare Worker: runs tasks in a fresh Ubuntu, and carries TCP for the
 // browser version. Everything except the static page needs WASMOS_TOKEN.
 import { connect } from 'cloudflare:sockets';
+import code from '../dist/code.wasm';
 import module from '../dist/wasmos.wasm';
 import { VM } from '../host/vm.mjs';
 
@@ -44,8 +45,9 @@ function tcp({ hostname, port, onopen, ondata, onclose }) {
 const MB = 1 << 20;
 const options = (env) => ({
   module,
+  code,
   connect: tcp,
-  // Workers must not compile code at run time.
+  // Workers must not compile code at run time, only use what is in `code`.
   jit: 0,
   // An isolate has 128 MB in total.
   memoryLimit: 48 * MB,

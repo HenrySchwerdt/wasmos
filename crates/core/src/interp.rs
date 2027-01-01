@@ -68,7 +68,11 @@ pub fn run(cpu: &mut Cpu, mm: &mut Mm, budget: i32) -> Exit {
     pool().dead_code.clear();
     if jit().enabled() {
         jit().tick();
-        run_loop::<true>(cpu, mm, budget)
+        let e = run_loop::<true>(cpu, mm, budget);
+        if e == Exit::Budget {
+            jit().sample(cpu.pc, mm);
+        }
+        e
     } else {
         run_loop::<false>(cpu, mm, budget)
     }

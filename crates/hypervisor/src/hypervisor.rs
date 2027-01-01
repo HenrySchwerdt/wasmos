@@ -40,6 +40,9 @@ pub struct Options {
     pub setup: String,
     /// Jumps to a place before it is compiled; 0 interprets only.
     pub jit: u32,
+    /// Guest code that was compiled in advance, from scripts/precompile.mjs.
+    /// Compiling it takes a while, so set `cache` too.
+    pub code: Option<Vec<u8>>,
     /// Directory where templates are kept for the next start. Whoever can write
     /// there can run code in this process.
     pub cache: Option<PathBuf>,
@@ -57,6 +60,7 @@ impl Options {
             setup: "ls -l / | sort | grep usr | sed s/a/b/ | head -1 >/dev/null".into(),
             // Compiling takes longer than in a browser, so less of it pays off.
             jit: 6000,
+            code: None,
             cache: None,
         }
     }
@@ -699,8 +703,10 @@ impl Hypervisor {
     /// Call this in a tokio runtime with time and I/O; it is used for timers and
     /// connections. VMs run in threads of their own.
     pub async fn new(options: Options) -> Result<Self> {
-        let Options { wasm, image, connect, threads, memory, idle, setup, jit, cache } = options;
-        let compiler = Arc::new(Compiler::new(wasm)?);
+        let Options { wasm, image, connect, threads, memory, idle, setup, jit, code, cache } = options;
+        let dir = cache.clone();
+        let compiler = blocking(move || Compiler::new(wasm, code.as_deref(), dir.as_deref())).await?;
+        let compiler = Arc::new(compiler);
         let platform = Platform { compiler, image: Arc::new(Image::new(image)), connect, jit, runtime: tokio::runtime::Handle::current() };
         let scheduler = Arc::new(Scheduler::new(threads).map_err(|e| Error::Vm(e.to_string()))?);
         let inner = Arc::new(Inner {

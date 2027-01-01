@@ -90,6 +90,8 @@ static mut FLAG: u32 = 0;
 static mut MISS: u64 = 0;
 /// Entry of the region that returned to the interpreter last.
 static mut LAST: u64 = 0;
+/// Turns in a page before its code from elsewhere is replaced
+const SAMPLES: u32 = 20;
 static mut JIT: Jit = Jit {
     install: None,
     threshold: 0,
@@ -126,6 +128,8 @@ pub struct PageJit {
     /// slot -> original instruction, table index
     entries: BTreeMap<u16, (Insn, u32)>,
     epoch: u32,
+    /// How often time ran out here, while it had code from elsewhere.
+    samples: u32,
     /// Accesses whose group kept crossing a page boundary.
     cuts: BTreeMap<u16, Cuts>,
 }
@@ -244,6 +248,7 @@ impl Jit {
     #[inline(never)]
     fn attach(&mut self, page: &mut CodePage) {
         page.jit.epoch = self.epoch;
+        page.jit.samples = 0;
         let from = self.ready.partition_point(|r| r.0 < page.hash);
         for (i, (hash, slot)) in self.ready.iter().enumerate().skip(from) {
             if *hash != page.hash {
@@ -263,6 +268,30 @@ impl Jit {
         if !page.jit.entries.is_empty() {
             self.id(page);
         }
+    }
+
+    /// Time ran out at `pc`. Code that was compiled in advance suits programs
+    /// in general; where one of them stays for long, its own does better.
+    pub fn sample(&mut self, pc: u64, mm: &mut Mm) {
+        if self.ready.is_empty() {
+            return;
+        }
+        let Ok(page) = mm.code_page(pc) else { return };
+        // SAFETY: the page is alive.
+        let page = unsafe { &mut *(page as *mut CodePage) };
+        page.jit.samples += 1;
+        if page.jit.samples != SAMPLES {
+            return;
+        }
+        let ready = self.ready_base..self.ready_base + self.ready.len() as u32;
+        let slots = &mut page.slots;
+        page.jit.entries.retain(|slot, (insn, index)| {
+            let keep = !ready.contains(index);
+            if !keep {
+                slots[*slot as usize] = *insn;
+            }
+            keep
+        });
     }
 
     /// Everything that was recorded, as one module. It imports the table index

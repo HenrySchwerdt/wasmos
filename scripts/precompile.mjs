@@ -30,7 +30,7 @@ const run = async () => {
 };
 // The first time shows which code there is; then regions are complete at once.
 const { stderr } = await run();
-vm.recordCode(300);
+vm.recordCode(1000);
 await run();
 await run();
 const code = vm.exportCode();

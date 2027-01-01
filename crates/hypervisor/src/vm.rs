@@ -9,7 +9,8 @@ use crate::{Error, Result, Spawn, Stats};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
-use wasmtime::{Caller, Extern, Instance, Linker, Memory, Module, Ref, ResourceLimiter, Store, Table, TypedFunc, WasmParams, WasmResults};
+use wasmtime::{AsContextMut, Caller, Extern, Global, GlobalType, Instance, Linker, Memory, Module, Mutability, Ref, ResourceLimiter, Store};
+use wasmtime::{Table, TypedFunc, Val, ValType, WasmParams, WasmResults};
 
 /// Milliseconds of guest work before others get their turn.
 const SLICE: f64 = 10.0;
@@ -106,6 +107,7 @@ struct Functions {
     stat: TypedFunc<u32, f64>,
     trim: TypedFunc<u32, ()>,
     jit_enable: TypedFunc<(u32, u32, u32, u32), ()>,
+    jit_ready: TypedFunc<(u32, u32, u32), u32>,
 }
 
 pub enum Step {
@@ -192,16 +194,23 @@ fn install(c: &mut Caller<Env>, p: u32, n: u32, size: u32) -> wasmtime::Result<(
     }
     let compiler = c.data().platform.compiler.clone();
     let module = compiler.guest(bytes(c, p, n)?.0)?;
+    link(&mut *c, &e, &module, None)?;
+    c.data_mut().code += module.image_range().end as usize - module.image_range().start as usize;
+    Ok(())
+}
+
+/// Instantiate guest code. The store keeps it.
+fn link(mut c: impl AsContextMut, e: &Exports, module: &Module, base: Option<Global>) -> wasmtime::Result<()> {
     let imports: Vec<Extern> = module
         .imports()
         .map(|i| match i.name() {
+            "base" => base.expect("only for code that was compiled in advance").into(),
             "memory" => e.memory.into(),
             "table" => e.table.into(),
             name => e.functions.iter().find(|f| f.0 == name).expect("known import").1.clone(),
         })
         .collect();
-    Instance::new(&mut *c, &module, &imports)?;
-    c.data_mut().code += module.image_range().end as usize - module.image_range().start as usize;
+    Instance::new(&mut c, module, &imports)?;
     Ok(())
 }
 
@@ -274,6 +283,7 @@ impl Vm {
             stat: func(&x, s, "stat")?,
             trim: func(&x, s, "trim")?,
             jit_enable: func(&x, s, "jit_enable")?,
+            jit_ready: func(&x, s, "jit_ready")?,
         };
         let export = |s: &mut Store<Env>, name: &str| x.get_export(s, name).ok_or_else(|| Error::Vm(format!("no export {name}")));
         let memory = export(s, "memory")?.into_memory().ok_or_else(|| Error::Vm("no memory".into()))?;
@@ -285,11 +295,24 @@ impl Vm {
 
     fn start_jit(&mut self) -> Result<()> {
         let env = self.store.data();
-        let (threshold, table) = (env.platform.jit, env.exports.as_ref().expect("instance is complete").table);
-        let size = table.size(&self.store) as u32;
-        let c = &self.store.data().platform.compiler;
+        let (threshold, c) = (env.platform.jit, env.platform.compiler.clone());
+        let e = env.exports.clone().expect("instance is complete");
+        let base = e.table.size(&self.store) as u32;
+        if let Some(r) = c.ready() {
+            e.table.grow(&mut self.store, r.regions as u64, Ref::Func(None))?;
+            let start = Global::new(&mut self.store, GlobalType::new(ValType::I32, Mutability::Const), Val::I32(base as i32))?;
+            link(&mut self.store, &e, &r.module, Some(start))?;
+        }
+        let size = e.table.size(&self.store) as u32;
         let (tail, fma) = (1, c.fma as u32);
-        Ok(self.f.jit_enable.call(&mut self.store, (threshold, tail, fma, size))?)
+        self.f.jit_enable.call(&mut self.store, (threshold, tail, fma, size))?;
+        if let Some(r) = c.ready() {
+            let (p, n) = self.pass(&r.list)?;
+            if self.f.jit_ready.call(&mut self.store, (p, n, base))? == 0 {
+                return Err(Error::Invalid("the code was made by another version".into()));
+            }
+        }
+        Ok(())
     }
 
     /// Copy data into the VM. The next call frees it there.

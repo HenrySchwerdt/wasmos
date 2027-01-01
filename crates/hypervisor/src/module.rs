@@ -44,10 +44,20 @@ pub struct Compiler {
     wasm: Vec<u8>,
     base: OnceLock<Module>,
     guest: Cache<[u8], Module>,
+    ready: Option<Ready>,
+}
+
+/// Guest code that was compiled in advance; all VMs share it.
+pub struct Ready {
+    pub module: Module,
+    /// Which regions it has, for the function `jit_ready` of the VM
+    pub list: Vec<u8>,
+    pub regions: u32,
 }
 
 impl Compiler {
-    pub fn new(wasm: Vec<u8>) -> Result<Self> {
+    /// Everything that the machine code depends on.
+    fn config() -> Config {
         let mut c = Config::new();
         c.cranelift_opt_level(OptLevel::Speed)
             // A memory image is as large as the machine that it holds.
@@ -59,12 +69,55 @@ impl Compiler {
             // Each batch of guest code would have to be registered.
             .native_unwind_info(false)
             .wasm_backtrace_max_frames(None)
-            .generate_address_map(false)
-            .enable_incremental_compilation(Arc::new(Functions(Cache::new(KEEP))))?;
+            .generate_address_map(false);
+        c
+    }
+
+    /// `code` is a module from scripts/precompile.mjs. Its machine code is
+    /// kept in the directory `cache`.
+    pub fn new(wasm: Vec<u8>, code: Option<&[u8]>, cache: Option<&Path>) -> Result<Self> {
+        let mut c = Self::config();
+        c.enable_incremental_compilation(Arc::new(Functions(Cache::new(KEEP))))?;
         let engine = Engine::new(&c)?;
         let linker = linker(&engine)?;
         let fma = Self::has_fma(&engine).unwrap_or(false);
-        Ok(Self { engine, linker, fma, wasm, base: OnceLock::new(), guest: Cache::new(KEEP) })
+        let mut c = Self { engine, linker, fma, wasm, base: OnceLock::new(), guest: Cache::new(KEEP), ready: None };
+        if let Some(code) = code {
+            c.ready = Some(c.make_ready(code, cache)?);
+        }
+        Ok(c)
+    }
+
+    pub fn ready(&self) -> Option<&Ready> {
+        self.ready.as_ref()
+    }
+
+    fn make_ready(&self, code: &[u8], cache: Option<&Path>) -> Result<Ready> {
+        let list = custom_section(code, b"regions").filter(|l| l.len() >= 8).ok_or_else(|| Error::Invalid("the code has no list of regions".into()))?.to_vec();
+        let file = cache.map(|dir| dir.join(format!("{:016x}.code", self.hash(&[code]))));
+        // SAFETY: only this function writes there, as the option asks for.
+        let saved = file.as_ref().and_then(|f| unsafe { self.load(f) }.ok());
+        let module = match saved {
+            Some(m) => m,
+            None => {
+                // Not with the other engine: it would keep a copy of everything.
+                let machine = Engine::new(&Self::config())?.precompile_module(code)?;
+                let stored = file.filter(|f| {
+                    let tmp = f.with_extension(format!("tmp{}", std::process::id()));
+                    std::fs::create_dir_all(f.parent().expect("it is in a directory")).is_ok()
+                        && std::fs::write(&tmp, &machine).is_ok()
+                        && std::fs::rename(&tmp, f).is_ok()
+                });
+                // SAFETY: this comes straight from the compiler. Memory of a
+                // file can be given back when it gets tight.
+                match stored.and_then(|f| unsafe { self.load(&f) }.ok()) {
+                    Some(m) => m,
+                    None => unsafe { Module::deserialize(&self.engine, &machine)? },
+                }
+            }
+        };
+        let regions = (list.len() as u32 - 8) / 10;
+        Ok(Ready { module, list, regions })
     }
 
     fn has_fma(engine: &Engine) -> wasmtime::Result<bool> {
@@ -115,6 +168,24 @@ impl Compiler {
         more.hash(&mut h);
         h.finish()
     }
+}
+
+fn custom_section<'a>(wasm: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut at = 8;
+    while at < wasm.len() {
+        let id = wasm[at];
+        at += 1;
+        let end = read_leb(wasm, &mut at)? as usize + at;
+        if id == 0 {
+            let mut p = at;
+            let n = read_leb(wasm, &mut p)? as usize;
+            if wasm.get(p..p + n)? == name {
+                return wasm.get(p + n..end);
+            }
+        }
+        at = end;
+    }
+    None
 }
 
 fn read_leb(d: &[u8], at: &mut usize) -> Option<u32> {
