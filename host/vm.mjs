@@ -172,7 +172,7 @@ export class VM {
   }
 
   constructor(options) {
-    this.options = { memoryLimit: 1024 * 1024 * 1024, slice: 10, jit: 6000, turns: 0xffffffff, ...options };
+    this.options = { memoryLimit: 1024 * 1024 * 1024, slice: 10, jit: 4000, turns: 0xffffffff, ...options };
     this.processes = new Map();
     this.sockets = new Map();
     this.pending = new Map();

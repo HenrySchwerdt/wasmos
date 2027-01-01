@@ -5,7 +5,7 @@ import { serve } from './thread.mjs';
 import { gunzip } from './vm.mjs';
 
 const port = { postMessage: (m, t) => parentPort.postMessage(m, t) };
-serve(port, ({ image, wasm, jit = 6000 }) => {
+serve(port, ({ image, wasm, jit = 4000 }) => {
   const o = nodeOptions({ image, wasm });
   return { ...o, jit, load: async (name) => gunzip(await o.load(name)) };
 });

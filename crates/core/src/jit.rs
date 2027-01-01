@@ -1409,9 +1409,17 @@ impl Compiler<'_> {
         let k = self.pages.iter().position(|p| p.0 == d).unwrap();
         let ok = self.page_base + k as u32;
         let base = self.pages[k].1 as usize;
-        self.c.get(ok).op(&[I32_EQZ, IF, VOID]).get(MM);
+        self.c.get(ok).op(&[I32_EQZ, IF, VOID]);
+        // Its entry in the code TLB says so, mostly.
         self.pc(d * PAGE as i64);
-        self.c.n(CALL, F_CODE).i32(base as i32).op(&[I32_NE, IF, VOID]);
+        let shift = 12 - size_of::<CTlbEntry>().trailing_zeros();
+        let mask = (CTLB_MASK as i32) * size_of::<CTlbEntry>() as i32;
+        let o = offset_of!(Mm, ctlb);
+        self.c.tee(A).op(&[WRAP]).i32(shift as i32).op(&[I32_SHR_U]).i32(mask).op(&[I32_AND]).get(MM).op(&[I32_ADD]).tee(T);
+        self.c.mem(I64_LOAD, o + offset_of!(CTlbEntry, tag)).get(A).op(&[I64_EQ, IF, I32]);
+        self.c.get(T).mem(I32_LOAD, o + offset_of!(CTlbEntry, base)).op(&[ELSE]);
+        self.c.get(MM).get(A).n(CALL, F_CODE).op(&[END]);
+        self.c.i32(base as i32).op(&[I32_NE, IF, VOID]);
         self.labels.extend([Label::Other, Label::Other]);
         self.pc(self.blocks[b].at * 2);
         self.c.set(NPC);
