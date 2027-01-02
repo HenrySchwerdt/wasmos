@@ -126,6 +126,37 @@ bytes go through a program's output to `web/screen.mjs`, without any network.
 An untouched machine is exchanged for a prepared one where the desktop runs
 already (`desktop.bin`, 14 MB); otherwise the desktop is started in yours.
 
+## Graphics
+
+`vm.display()` plugs a screen, a keyboard and a pointer into a VM. Programs see
+`/dev/dri/card0` and `renderD128` with the interface of the `virtio_gpu` driver,
+and `/dev/input/event*`, so unmodified libdrm, libinput and Wayland compositors
+work. Without that call a VM has none of it.
+
+```bash
+node scripts/desktop.mjs image-weston weston   # an image with Weston
+```
+
+```js
+import { Picture, png } from './host/display.mjs';
+const vm = await createVM({ image: 'image-weston', memoryLimit: 2 ** 31 });
+const picture = new Picture();
+const display = vm.display(picture, { width: 1280, height: 720 });
+vm.spawn(['/usr/local/bin/weston-desktop']);
+display.pointer(16, 16, 1);
+display.type('ls\n');
+await writeFile('screen.png', await png(picture));
+```
+
+`Picture` keeps the picture in memory. In a browser, pass an object that puts
+pixels on a canvas instead; `host/display.mjs` describes its methods. The host
+only gets the parts that changed. `display.resize()` offers another size to the
+guest; whether it is used depends on the compositor (Weston keeps its own).
+
+There is one screen with 60 pictures per second and no 3D: the guest's
+processor draws everything. No udevd or logind is needed: the files that udevd
+would write are there, and `seatd` gives compositors access to the devices.
+
 ## Cloudflare Worker
 
 ```bash
@@ -149,7 +180,8 @@ the token can open TCP connections through the Worker.
   Only code compiled in advance is fast there; the interpreter is 2 to 6 times
   slower. `jit: 0` turns the JIT off elsewhere.
 - One CPU core per VM in Node.js, the browser and Workers; in the Rust
-  hypervisor one per program. No kernel modules, containers, GPU or systemd services.
+  hypervisor one per program. No kernel modules, containers, 3D graphics or
+  systemd services.
 - Outgoing TCP and DNS only.
 - Files live in memory; use snapshots to keep them.
 
