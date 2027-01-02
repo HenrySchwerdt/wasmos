@@ -1117,7 +1117,7 @@ impl Kernel {
                 let fds = [x, y].map(|(r, w)| {
                     let s = Sock::new(AF_UNIX, SOCK_STREAM);
                     *s.state.borrow_mut() = SockState::Stream(Some(r), Some(w));
-                    s.peer_pid.set(t.pid);
+                    s.peer_cred.set(self.cred(t));
                     self.new_fd(t, FileKind::Sock(s), a[1], b"socket:[2]")
                 });
                 for (i, f) in fds.into_iter().enumerate() {
@@ -1194,12 +1194,20 @@ impl Kernel {
                     (1, 39) => s.domain,
                     (1, 30) => matches!(&*s.state.borrow(), SockState::Listen(_)) as u32,
                     (1, 17) => {
-                        let b: Vec<u8> = [s.peer_pid.get() as u32, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                        let (pid, uid, gid) = s.peer_cred.get();
+                        let b: Vec<u8> = [pid as u32, uid, gid].iter().flat_map(|v| v.to_le_bytes()).collect();
                         let n = (mm.r32(a[4])? as usize).min(12);
                         mm.write(a[3], &b[..n])?;
                         mm.w32(a[4], n as u32)?;
                         return Ok(0);
                     }
+                    // A file for the other process
+                    (1, 77) => match s.peer_cred.get().0 {
+                        0 => return Err(ENODATA.into()),
+                        pid => self.new_fd(t, FileKind::PidFd(pid), O_CLOEXEC as u64, b"anon_inode:[pidfd]")? as u32,
+                    },
+                    // Security label, groups, and what is newer
+                    (1, 31 | 59 | 78..) => return Err(ENOPROTOOPT.into()),
                     _ => 0,
                 };
                 let n = (mm.r32(a[4])? as usize).min(4);

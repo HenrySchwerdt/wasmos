@@ -39,12 +39,15 @@ pub struct Conn {
 
 pub enum SockState {
     New,
-    Listen(VecDeque<(End, End, Addr)>),
+    Listen(VecDeque<(End, End, Addr, Cred)>),
     /// Receiving and sending side.
     Stream(Option<End>, Option<End>),
     Host(u32, Rc<RefCell<Conn>>),
     Dgram(VecDeque<(Vec<u8>, Addr)>),
 }
+
+/// Process, user and group
+pub type Cred = (i32, u32, u32);
 
 pub struct Sock {
     pub domain: u32,
@@ -53,7 +56,7 @@ pub struct Sock {
     pub local: RefCell<Addr>,
     pub peer: RefCell<Addr>,
     pub err: Cell<i32>,
-    pub peer_pid: Cell<i32>,
+    pub peer_cred: Cell<Cred>,
 }
 
 impl Drop for Sock {
@@ -86,7 +89,7 @@ impl Sock {
             local: RefCell::new(Addr::None),
             peer: RefCell::new(Addr::None),
             err: Cell::new(0),
-            peer_pid: Cell::new(0),
+            peer_cred: Cell::new((0, 0, 0)),
         })
     }
 
@@ -375,8 +378,13 @@ impl Kernel {
         let key = self.listen_key(t, &l)?;
         self.net.listeners.insert(key, Rc::downgrade(s));
         *s.state.borrow_mut() = SockState::Listen(VecDeque::new());
-        s.peer_pid.set(t.pid);
+        s.peer_cred.set(self.cred(t));
         Ok(0)
+    }
+
+    pub fn cred(&mut self, t: &Task) -> Cred {
+        let p = self.proc(t);
+        (t.pid, p.uid[1], p.gid[1])
     }
 
     pub fn sock_connect(&mut self, t: &mut Task, s: &Rc<Sock>, a: Addr, nonblock: bool) -> Res<i64> {
@@ -439,18 +447,19 @@ impl Kernel {
             *s.local.borrow_mut() = Addr::Inet([127, 0, 0, 1], p);
         }
         let (x, y) = pair();
+        let me = self.cred(t);
         match &mut *l.state.borrow_mut() {
-            SockState::Listen(q) => q.push_back((y.0, y.1, s.local.borrow().clone())),
+            SockState::Listen(q) => q.push_back((y.0, y.1, s.local.borrow().clone(), me)),
             _ => return Err(ECONNREFUSED.into()),
         }
         *s.state.borrow_mut() = SockState::Stream(Some(x.0), Some(x.1));
-        s.peer_pid.set(l.peer_pid.get());
+        s.peer_cred.set(l.peer_cred.get());
         bump();
         Ok(0)
     }
 
     pub fn sock_accept(&mut self, s: &Rc<Sock>) -> Result<Rc<Sock>, i32> {
-        let (r, w, peer) = match &mut *s.state.borrow_mut() {
+        let (r, w, peer, cred) = match &mut *s.state.borrow_mut() {
             SockState::Listen(q) => q.pop_front().ok_or(EAGAIN)?,
             _ => return Err(EINVAL),
         };
@@ -461,6 +470,7 @@ impl Kernel {
             a => a.clone(),
         };
         *n.peer.borrow_mut() = peer;
+        n.peer_cred.set(cred);
         Ok(n)
     }
 
