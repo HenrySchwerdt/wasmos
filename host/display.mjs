@@ -58,7 +58,7 @@ export class Display {
   update() {
     let changed = false;
     for (;;) {
-      const at = this.vm.x.display_update(this.fresh ? 1 : 0);
+      const at = this.vm.x.display_update(this.fresh ? 1 : 0) >>> 0;
       this.fresh = false;
       // Making a copy can have moved the memory.
       const { buffer } = this.vm.x.memory;

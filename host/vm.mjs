@@ -193,7 +193,7 @@ export class VM {
   }
 
   instantiate() {
-    const mem = (p, n) => new Uint8Array(this.x.memory.buffer, p, n);
+    const mem = (p, n) => new Uint8Array(this.x.memory.buffer, p >>> 0, n);
     const str = (p, n) => new TextDecoder().decode(mem(p, n).slice());
     const host = {
       real_ms: () => Date.now(),
@@ -272,13 +272,13 @@ export class VM {
   /** Bytes of a module for the option `code` of any VM of the same version. */
   exportCode() {
     const n = this.x.jit_export();
-    return new Uint8Array(this.x.memory.buffer, this.x.out_ptr(), n).slice();
+    return new Uint8Array(this.x.memory.buffer, this.x.out_ptr() >>> 0, n).slice();
   }
 
   /** Copy data into the VM and hand it to `f(pointer, length)`. */
   pass(data, f) {
     const p = this.x.alloc(data.length);
-    new Uint8Array(this.x.memory.buffer, p, data.length).set(data);
+    new Uint8Array(this.x.memory.buffer, p >>> 0, data.length).set(data);
     return f(p, data.length);
   }
 
@@ -431,7 +431,7 @@ export class VM {
   async readFile(path) {
     for (;;) {
       const n = this.pass(bytes(path), (p, l) => this.x.get_file(p, l));
-      if (n >= 0) return new Uint8Array(this.x.memory.buffer, this.x.out_ptr(), n).slice();
+      if (n >= 0) return new Uint8Array(this.x.memory.buffer, this.x.out_ptr() >>> 0, n).slice();
       if (n !== -11) throw Object.assign(new Error(`cannot read ${path}: errno ${-n}`), { errno: -n });
       await Promise.all(this.pending.values());
     }
