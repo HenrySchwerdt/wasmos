@@ -341,6 +341,32 @@ pub extern "C" fn trim(template: u32) {
     })
 }
 
+// --- display -------------------------------------------------------------------
+
+/// Plug in a display of this size, with keyboard and pointer, or give it
+/// another size. The guest may keep the old one.
+#[no_mangle]
+pub extern "C" fn display(width: u32, height: u32) {
+    with(|k| k.plug_display(width, height))
+}
+/// What is new on the display; returns the address of a `drm::Update`. Call it
+/// until its first field is 0. What it points to is valid until the next call.
+/// `all`: begin with the whole picture.
+#[no_mangle]
+pub extern "C" fn display_update(all: u32) -> *const wasmos_core::drm::Update {
+    static NONE: wasmos_core::drm::Update = wasmos_core::drm::Update { kind: 0, x: 0, y: 0, width: 0, height: 0, data: 0 };
+    let Some(c) = wasmos_core::drm::card() else { return &NONE };
+    if all != 0 {
+        c.refresh();
+    }
+    c.update()
+}
+/// An event of device 0, the keyboard, or 1, the pointer, with the numbers of
+/// Linux. Type 0 ends a group of events.
+#[no_mangle]
+pub extern "C" fn device_event(device: u32, kind: u32, code: u32, value: i32) {
+    wasmos_core::input::event(device, kind, code, value)
+}
 
 // --- compiler ------------------------------------------------------------------
 

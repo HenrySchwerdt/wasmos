@@ -120,6 +120,18 @@ test('tar unpacks, and openat2 keeps to its limits', async () => {
   );
   assert.equal(r.stdout, 'same\nok ok 18 18 18 18 ok ok 2 40 ok ', r.stderr);
 });
+test('a program sees who is at the other end of a socket', async () => {
+  const r = await (await createVM()).exec(
+    String.raw`perl -MSocket -e '
+      socket my $l, AF_UNIX, SOCK_STREAM, 0; bind $l, sockaddr_un("/tmp/s"); chmod 0777, "/tmp/s"; listen $l, 5;
+      my $child = fork;
+      if (!$child) { $) = 7; $> = 9; socket my $c, AF_UNIX, SOCK_STREAM, 0; connect $c, sockaddr_un("/tmp/s") or die $!; sysread $c, my $b, 1; exit }
+      accept my $a, $l; my ($pid, $uid, $gid) = unpack "L3", getsockopt $a, 1, 17;
+      print $pid == $child, " $uid $gid ", readlink "/proc/self/fd/" . unpack "L", getsockopt $a, 1, 77;'`,
+    { timeout: 20000 },
+  );
+  assert.equal(r.stdout, '1 9 7 anon_inode:[pidfd]', r.stderr);
+});
 test('code compiled in advance works in another VM, also without a compiler', async () => {
   const cmd = `perl -e 'my %h; $h{$_ % 7} += $_ for 1..30000; print join ",", map { $h{$_} } 0..6'; for i in {1..200}; do ((s += i * i)); done; echo " $s"`;
   const first = await createVM({ code: null, jit: 0 });

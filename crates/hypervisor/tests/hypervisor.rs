@@ -583,3 +583,16 @@ async fn vms_share_the_image() {
     assert!(other.attach(p.pid).await.is_ok());
     hv.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_starts_while_files_fill_the_memory() {
+    let _l = alone().await;
+    let hv = start(2, 60000).await;
+    let vm = hv.create(Create { limits: Limits { memory: 32 * MB, ..Limits::default() }, ..Create::default() }).unwrap();
+    let read = "while true; do find /usr/lib /usr/share -type f -links 1 -size +20k | xargs cat > /dev/null; done";
+    vm.spawn(["/bin/bash", "-c", read], Spawn::default()).await.unwrap();
+    for _ in 0..300 {
+        assert_eq!(exec(vm.clone(), "echo ok").await, (0, "ok\n".into()));
+    }
+    hv.close().await;
+}

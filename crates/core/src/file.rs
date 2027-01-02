@@ -17,6 +17,11 @@ pub struct Pipe {
     pub writers: u32,
     /// A FIFO reader only sees end-of-file after a writer was there.
     pub had_writer: bool,
+    /// Bytes that were read so far
+    read: u64,
+    /// Open files that somebody sent through a socket, with first byte and
+    /// length of the message
+    files: VecDeque<(u64, usize, Vec<FileRef>)>,
 }
 pub type PipeRef = Rc<RefCell<Pipe>>;
 
@@ -39,13 +44,36 @@ impl End {
         End { pipe: pipe.clone(), write }
     }
     pub fn read(&self, max: usize) -> Result<Vec<u8>, i32> {
+        self.receive(max).map(|r| r.0)
+    }
+    /// Read with the files that came along. One call does not go beyond a
+    /// message with files, or into the next one.
+    pub fn receive(&self, max: usize) -> Result<(Vec<u8>, Vec<FileRef>), i32> {
         let mut p = self.pipe.borrow_mut();
         if p.buf.is_empty() {
-            return if p.writers == 0 && p.had_writer { Ok(Vec::new()) } else { Err(EAGAIN) };
+            return if p.writers == 0 && p.had_writer { Ok(Default::default()) } else { Err(EAGAIN) };
         }
-        let n = max.min(p.buf.len());
+        let at = p.read;
+        let (len, files) = match p.files.pop_front_if(|f| f.0 == at) {
+            Some((_, len, files)) => (len, files),
+            None => (p.files.front().map_or(usize::MAX, |f| (f.0 - at) as usize), Vec::new()),
+        };
+        let n = max.min(p.buf.len()).min(len);
+        p.read += n as u64;
         bump();
-        Ok(p.buf.drain(..n).collect())
+        Ok((p.buf.drain(..n).collect(), files))
+    }
+    /// Write with files for the one who reads the first byte.
+    pub fn send(&self, data: &[u8], files: &mut Vec<FileRef>) -> Result<usize, i32> {
+        let at = {
+            let p = self.pipe.borrow();
+            p.read + p.buf.len() as u64
+        };
+        let n = self.write(data)?;
+        if !files.is_empty() && n > 0 {
+            self.pipe.borrow_mut().files.push_back((at, n, core::mem::take(files)));
+        }
+        Ok(n)
     }
     pub fn write(&self, data: &[u8]) -> Result<usize, i32> {
         let mut p = self.pipe.borrow_mut();
@@ -91,6 +119,10 @@ impl Drop for End {
             p.writers -= 1;
         } else {
             p.readers -= 1;
+            // Closing them may come back here.
+            let files = core::mem::take(&mut p.files);
+            drop(p);
+            drop(files);
         }
         bump();
     }
@@ -365,6 +397,10 @@ pub enum FileKind {
     Signals(Cell<u64>),
     /// Accepted but never ready (inotify).
     Idle,
+    /// /dev/dri
+    Card(crate::drm::Client),
+    /// /dev/input
+    Input(crate::input::Client),
 }
 
 pub struct File {
@@ -402,6 +438,8 @@ impl File {
     pub fn inode(&self) -> Option<&InodeRef> {
         match &self.kind {
             FileKind::Inode(i) | FileKind::Bytes(_, i) => Some(i),
+            FileKind::Card(c) => Some(&c.node),
+            FileKind::Input(c) => Some(&c.node),
             _ => None,
         }
     }

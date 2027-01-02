@@ -11,7 +11,7 @@ if (!existsSync(`${image}/index.gz`)) execFileSync(process.execPath, ['scripts/d
 
 mkdirSync('dist/vendor', { recursive: true });
 cpSync('web', 'dist', { recursive: true });
-for (const f of ['vm.mjs', 'scheduler.mjs', 'start.mjs']) cpSync(`host/${f}`, `dist/${f}`);
+for (const f of ['vm.mjs', 'display.mjs', 'scheduler.mjs', 'start.mjs']) cpSync(`host/${f}`, `dist/${f}`);
 rmSync('dist/image', { recursive: true, force: true });
 cpSync(image, 'dist/image', { recursive: true });
 cpSync('target/wasm32-unknown-unknown/release/wasmos.wasm', 'dist/wasmos.wasm');

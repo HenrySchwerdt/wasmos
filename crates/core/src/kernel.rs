@@ -176,6 +176,8 @@ pub struct Kernel {
     pub root: InodeRef,
     pub next_pid: i32,
     pub net: Net,
+    /// Timers up to this time have woken their readers.
+    fired: u64,
     pub consoles: BTreeMap<i32, Rc<Console>>,
     /// Terminals in /dev/pts.
     pub terminals: BTreeMap<i32, Weak<Console>>,
@@ -213,6 +215,7 @@ impl Kernel {
             root,
             next_pid: 1,
             net: Net::default(),
+            fired: 0,
             consoles: BTreeMap::new(),
             terminals: BTreeMap::new(),
             hostname: b"wasmos".to_vec(),
@@ -418,6 +421,13 @@ impl Kernel {
             let path = self.search_path(&t, &argv[0], env)?;
             // The program may not be loaded yet, so start it with a call to
             // execve that can be restarted like any other.
+            let r = self.stage_exec(&mut t, &path, argv, env);
+            if !pool().oom {
+                return r;
+            }
+            // Nobody else may be there to make room.
+            self.reclaim(false);
+            pool().oom = false;
             self.stage_exec(&mut t, &path, argv, env)
         })();
         match r {
@@ -430,6 +440,7 @@ impl Kernel {
                 self.consoles.remove(&pid);
                 Err(match e {
                     Stop::Err(e) => e,
+                    _ if pool().oom => ENOMEM,
                     _ => EIO,
                 })
             }
@@ -672,11 +683,11 @@ impl Kernel {
         let f = self.others().flat_map(|t| {
             let fds = t.files.borrow();
             fds.fds.iter().flatten().filter_map(|(f, _)| match &f.kind {
-                FileKind::Timer(e, _) if e.get() > mono_ns() => Some(e.get()),
+                FileKind::Timer(e, _) if e.get() > self.fired => Some(e.get()),
                 _ => None,
             }).collect::<Vec<_>>()
         });
-        t.chain(a).chain(f).min()
+        t.chain(a).chain(f).chain(crate::drm::card().and_then(|c| c.deadline())).min()
     }
 
     fn fire_timers(&mut self, now: u64) {
@@ -686,16 +697,20 @@ impl Kernel {
             a.0 = if a.1 == 0 { 0 } else { now + a.1 };
             self.signal_proc(pid, SIGALRM, (0, 0x80, 0));
         }
+        if let Some(c) = crate::drm::card() {
+            c.tick(now);
+        }
         // A timerfd that expires must wake its readers.
         for t in self.others() {
             for (f, _) in t.files.borrow().fds.iter().flatten() {
                 if let FileKind::Timer(e, _) = &f.kind {
-                    if e.get() != 0 && e.get() <= now && now - e.get() < 1_000_000_000 {
+                    if e.get() > self.fired && e.get() <= now {
                         bump();
                     }
                 }
             }
         }
+        self.fired = now;
     }
 
     /// Give one task a turn. Returns whether it made progress.
@@ -720,7 +735,7 @@ impl Kernel {
             return true;
         }
         let start = mono_ns();
-        let mut progress = false;
+        let (mut progress, mut turn) = (false, true);
         // Jumps per turn; a few milliseconds of work at most.
         for _ in 0..64 {
             let g = gen();
@@ -731,13 +746,18 @@ impl Kernel {
             match e {
                 Exit::Ecall => {
                     k.syscalls += 1;
-                    let pc = t.cpu.pc;
+                    let (pc, nr) = (t.cpu.pc, t.cpu.x[17]);
                     // Since now nobody else changes anything.
                     let g = gen();
                     match k.syscall(t) {
                         Ok(v) => {
                             t.cpu.x[10] = v as u64;
                             k.done(t, pc);
+                            // sched_yield, or a poll without result: others may
+                            // need a lock that this one holds most of the time.
+                            if nr == 124 || v == 0 && matches!(nr, 22 | 72 | 73) {
+                                turn = false;
+                            }
                         }
                         Err(Stop::Err(e)) => {
                             t.cpu.x[10] = -(e as i64) as u64;
@@ -805,7 +825,7 @@ impl Kernel {
             }
             progress = true;
             k.deliver_signals(t, false);
-            if t.state == State::Dead || smp().stops(cpu) {
+            if t.state == State::Dead || !turn || smp().stops(cpu) {
                 break;
             }
         }

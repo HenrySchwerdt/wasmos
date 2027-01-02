@@ -209,10 +209,11 @@ impl Kernel {
         let args: Vec<u64> = argv.iter().map(|s| push(&mut mm, s)).collect::<Res<_>>()?;
         let p = self.proc(t);
         let hwcap = "IMAFDCV".bytes().fold(0u64, |a, b| a | 1 << (b - b'A'));
-        let aux: [(u64, u64); 19] = [
+        let other_rights = p.uid[0] != p.uid[1] || p.gid[0] != p.gid[1];
+        let aux: [(u64, u64); 20] = [
             (3, e.phdr), (4, 56), (5, e.phnum), (6, 4096), (7, ld_base), (8, 0), (9, e.entry),
             (11, p.uid[0] as u64), (12, p.uid[1] as u64), (13, p.gid[0] as u64), (14, p.gid[1] as u64),
-            (16, hwcap), (17, 100), (15, a_plat), (25, a_rnd), (31, a_exec), (26, 0), (51, crate::signal::FRAME), (0, 0),
+            (16, hwcap), (17, 100), (15, a_plat), (23, other_rights as u64), (25, a_rnd), (31, a_exec), (26, 0), (51, crate::signal::FRAME), (0, 0),
         ];
         let mut words = vec![args.len() as u64];
         words.extend(&args);

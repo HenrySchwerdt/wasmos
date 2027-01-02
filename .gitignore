@@ -3,5 +3,6 @@ node_modules/
 /dist/
 /image/
 /image-desktop/
+/image-weston
 .wrangler/
 .dev.vars
