@@ -19,8 +19,9 @@ pub struct Pipe {
     pub had_writer: bool,
     /// Bytes that were read so far
     read: u64,
-    /// Open files that somebody sent through a socket, and with which byte
-    files: VecDeque<(u64, Vec<FileRef>)>,
+    /// Open files that somebody sent through a socket, with first byte and
+    /// length of the message
+    files: VecDeque<(u64, usize, Vec<FileRef>)>,
 }
 pub type PipeRef = Rc<RefCell<Pipe>>;
 
@@ -45,17 +46,19 @@ impl End {
     pub fn read(&self, max: usize) -> Result<Vec<u8>, i32> {
         self.receive(max).map(|r| r.0)
     }
-    /// Read with the files that came along. Bytes that came with others are
-    /// left for the next time.
+    /// Read with the files that came along. One call does not go beyond a
+    /// message with files, or into the next one.
     pub fn receive(&self, max: usize) -> Result<(Vec<u8>, Vec<FileRef>), i32> {
         let mut p = self.pipe.borrow_mut();
         if p.buf.is_empty() {
             return if p.writers == 0 && p.had_writer { Ok(Default::default()) } else { Err(EAGAIN) };
         }
         let at = p.read;
-        let files = p.files.pop_front_if(|f| f.0 == at).map_or(Vec::new(), |f| f.1);
-        let next = p.files.front().map_or(usize::MAX, |f| (f.0 - at) as usize);
-        let n = max.min(p.buf.len()).min(next);
+        let (len, files) = match p.files.pop_front_if(|f| f.0 == at) {
+            Some((_, len, files)) => (len, files),
+            None => (p.files.front().map_or(usize::MAX, |f| (f.0 - at) as usize), Vec::new()),
+        };
+        let n = max.min(p.buf.len()).min(len);
         p.read += n as u64;
         bump();
         Ok((p.buf.drain(..n).collect(), files))
@@ -68,7 +71,7 @@ impl End {
         };
         let n = self.write(data)?;
         if !files.is_empty() && n > 0 {
-            self.pipe.borrow_mut().files.push_back((at, core::mem::take(files)));
+            self.pipe.borrow_mut().files.push_back((at, n, core::mem::take(files)));
         }
         Ok(n)
     }

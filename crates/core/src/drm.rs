@@ -224,6 +224,12 @@ impl Drop for Client {
         c.opens -= 1;
         if c.master == me.id {
             c.master = 0;
+            // Its mouse pointer, if there is no framebuffer to remove
+            if c.state.planes[1].frame.as_ref().is_some_and(|f| f.id == 0) {
+                let mut s = c.state.clone();
+                s.planes[1] = Plane::default();
+                c.install(s, [None, Some(Vec::new())]);
+            }
         }
         for id in me.frames.take() {
             c.remove_frame(id, true);
@@ -941,6 +947,10 @@ impl Client {
         if matches!(nr, 0x11 | 0xa2 | 0xa3 | 0xa5 | 0xab | 0xb0 | 0xb1 | 0xb7 | 0xba..=0xbc) && c.master != me.id {
             return Err(EACCES.into());
         }
+        // Nobody waits for that many events.
+        if matches!(nr, 0x3a | 0x3c) && c.events.len() >= 256 {
+            return Err(ENOMEM.into());
+        }
         let u32s = |v: &[u32]| -> Vec<[u8; 4]> { v.iter().map(|v| v.to_le_bytes()).collect() };
         match nr {
             // --- general
@@ -1049,9 +1059,9 @@ impl Client {
             }
             0x3c => {
                 let now = mono_ns() / FRAME;
-                let n = a.get64(8) + if a.get(4) & 1 != 0 { now } else { 0 };
+                let n = a.get64(8).saturating_add(if a.get(4) & 1 != 0 { now } else { 0 });
                 let n = if a.get(4) & 2 != 0 { n.max(now + 1) } else { n };
-                c.events.push(Event { kind: 3, at: n.max(now) * FRAME, user: a.get64(16), to: Rc::downgrade(me) });
+                c.events.push(Event { kind: 3, at: n.max(now).saturating_mul(FRAME), user: a.get64(16), to: Rc::downgrade(me) });
                 a.set64(8, n);
             }
 

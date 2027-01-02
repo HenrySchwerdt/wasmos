@@ -176,6 +176,8 @@ pub struct Kernel {
     pub root: InodeRef,
     pub next_pid: i32,
     pub net: Net,
+    /// Timers up to this time have woken their readers.
+    fired: u64,
     pub consoles: BTreeMap<i32, Rc<Console>>,
     /// Terminals in /dev/pts.
     pub terminals: BTreeMap<i32, Weak<Console>>,
@@ -213,6 +215,7 @@ impl Kernel {
             root,
             next_pid: 1,
             net: Net::default(),
+            fired: 0,
             consoles: BTreeMap::new(),
             terminals: BTreeMap::new(),
             hostname: b"wasmos".to_vec(),
@@ -671,7 +674,7 @@ impl Kernel {
         let f = self.others().flat_map(|t| {
             let fds = t.files.borrow();
             fds.fds.iter().flatten().filter_map(|(f, _)| match &f.kind {
-                FileKind::Timer(e, _) if e.get() > mono_ns() => Some(e.get()),
+                FileKind::Timer(e, _) if e.get() > self.fired => Some(e.get()),
                 _ => None,
             }).collect::<Vec<_>>()
         });
@@ -692,12 +695,13 @@ impl Kernel {
         for t in self.others() {
             for (f, _) in t.files.borrow().fds.iter().flatten() {
                 if let FileKind::Timer(e, _) = &f.kind {
-                    if e.get() != 0 && e.get() <= now && now - e.get() < 1_000_000_000 {
+                    if e.get() > self.fired && e.get() <= now {
                         bump();
                     }
                 }
             }
         }
+        self.fired = now;
     }
 
     /// Give one task a turn. Returns whether it made progress.

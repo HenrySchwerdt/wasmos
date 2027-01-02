@@ -72,7 +72,7 @@ fn bit(b: &Bits, i: u16) -> bool {
 
 impl Board {
     fn new(name: &'static str, product: u16, codes: &'static [(u16, u16, u16)], properties: &'static [&'static str]) -> Board {
-        Board { name, id: [6, 0x0627, product, 1], properties, codes, keys: [0; 96], abs: [ABS_MAX / 2; 2], report: Vec::new(), readers: Vec::new(), grab: Weak::new() }
+        Board { name, id: [6, 0x0627, product, 1], properties, codes, keys: [0; 96], abs: [0; 2], report: Vec::new(), readers: Vec::new(), grab: Weak::new() }
     }
     fn has(&self, ty: u16, code: u16) -> bool {
         self.codes.iter().any(|c| c.0 == ty && code >= c.1 && code <= c.2)
