@@ -44,15 +44,15 @@ pub struct Compiler {
     wasm: Vec<u8>,
     base: OnceLock<Module>,
     guest: Cache<[u8], Module>,
-    ready: Option<Ready>,
+    ready: Option<Arc<Ready>>,
 }
 
-/// Guest code that was compiled in advance; all VMs share it.
+/// Guest code that was compiled in advance; VMs share it.
 pub struct Ready {
-    pub module: Module,
+    /// With the number of their regions
+    pub parts: Vec<(Module, u32)>,
     /// Which regions it has, for the function `jit_ready` of the VM
     pub list: Vec<u8>,
-    pub regions: u32,
     /// Stands for all of it, not 0
     pub id: u32,
 }
@@ -86,13 +86,30 @@ impl Compiler {
         let fma = Self::has_fma(&engine).unwrap_or(false);
         let mut c = Self { engine, linker, fma, wasm, base: OnceLock::new(), guest: Cache::new(KEEP), ready: None };
         if let Some(code) = code {
-            c.ready = Some(c.make_ready(code, cache)?);
+            c.ready = Some(Arc::new(c.make_ready(code, cache)?));
         }
         Ok(c)
     }
 
-    pub fn ready(&self) -> Option<&Ready> {
-        self.ready.as_ref()
+    pub fn ready(&self) -> Option<Arc<Ready>> {
+        self.ready.clone()
+    }
+
+    /// All VMs have the code of the option `code`; those of a template can have
+    /// more, which another VM recorded.
+    pub fn more_ready(&self, code: &[u8], cache: Option<&Path>) -> Result<Arc<Ready>> {
+        let mut r = self.make_ready(code, cache)?;
+        // The JIT leaves these in place, see `Jit::ready`.
+        r.list[8..].chunks_exact_mut(10).for_each(|d| d[9] |= 128);
+        if let Some(first) = &self.ready {
+            if r.list[..8] != first.list[..8] {
+                return Err(Error::Invalid("the code was made by another version".into()));
+            }
+            r.list = [&first.list[..], &r.list[8..]].concat();
+            r.parts = [&first.parts[..], &r.parts[..]].concat();
+            r.id = r.id.rotate_left(7).wrapping_add(first.id) | 1;
+        }
+        Ok(Arc::new(r))
     }
 
     fn make_ready(&self, code: &[u8], cache: Option<&Path>) -> Result<Ready> {
@@ -120,7 +137,7 @@ impl Compiler {
             }
         };
         let regions = (list.len() as u32 - 8) / 10;
-        Ok(Ready { module, list, regions, id: self.hash(&[code]) as u32 | 1 })
+        Ok(Ready { parts: vec![(module, regions)], list, id: self.hash(&[code]) as u32 | 1 })
     }
 
     fn has_fma(engine: &Engine) -> wasmtime::Result<bool> {

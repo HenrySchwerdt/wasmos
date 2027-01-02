@@ -253,6 +253,44 @@ async fn templates() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn templates_learn() {
+    let _l = alone().await;
+    let count = "for ((i = 0, s = 0; i < 20000; i++)); do ((s += i * i % 7)); done; echo $s";
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let setup = format!("echo {stamp} > /root/f");
+    let create = || Create { template: Some("mine".into()), ..Create::default() };
+    let hv = start(2, 200).await;
+    hv.template("mine", &setup).await.unwrap();
+    let plain = hv.create(create()).unwrap();
+    let want = exec(plain.clone(), count).await;
+    let before = plain.info().stats.regions;
+    assert!(hv.learn("mine", "false").await.is_err());
+    hv.learn("mine", &format!("echo changed > f; {count}")).await.unwrap();
+    assert!(hv.learn("mine", "true").await.is_err());
+    let data = hv.export_template("mine").await.unwrap();
+    hv.close().await;
+    // From the cache, and from another machine
+    for import in [false, true] {
+        let hv = start(2, 200).await;
+        if import {
+            hv.import_template("mine", data.clone()).await.unwrap();
+        } else {
+            hv.template("mine", &setup).await.unwrap();
+            hv.learn("mine", &format!("echo changed > f; {count}")).await.unwrap();
+        }
+        let vm = hv.create(create()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(exec(vm.clone(), count).await, want);
+            let n = vm.info().stats.regions;
+            assert!(n * 3 < before, "{n} instead of {before} regions");
+            until("does not sleep", || vm.info().state == State::Asleep).await;
+        }
+        assert_eq!(exec(vm, "cat f").await.1, format!("{stamp}\n"));
+        hv.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn input_output_and_timeout() {
     let _l = alone().await;
     let hv = start(2, 200).await;

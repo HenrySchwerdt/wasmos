@@ -7,7 +7,7 @@ use crate::{Error, Result};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const TEMPLATE: &[u8; 8] = b"wasmosT1";
+const TEMPLATE: &[u8; 8] = b"wasmosT2";
 const VM: &[u8; 8] = b"wasmosV2";
 
 /// Milliseconds that other machines agree on
@@ -95,6 +95,7 @@ pub fn write_template(t: &Template, engine: u64) -> Vec<u8> {
     put_list(&mut d, &to_u32(&t.pids));
     d.extend((t.bytes().len() as u64).to_le_bytes());
     put_pages(&mut d, &Pages::all(t.bytes()));
+    d.extend_from_slice(t.learned.as_ref().map_or(&[], |c| c));
     d
 }
 
@@ -106,10 +107,11 @@ pub fn read_template(compiler: &Compiler, engine: u64, data: &[u8]) -> Result<Te
     r.same(engine, "version or image")?;
     let (clock, pids, size) = (r.f64()?, to_pids(r.list()?), r.size()?);
     let pages = r.pages()?;
-    r.end()?;
     let mut all = vec![0; size];
     pages.put(&mut all, None)?;
-    Template::new(compiler, &all, clock, pids)
+    let t = Template::new(compiler, compiler.ready(), &all, clock, pids)?;
+    // The rest is code from `learn`.
+    if r.0.is_empty() { Ok(t) } else { t.with_code(compiler, r.0.to_vec(), None) }
 }
 
 /// A VM that sleeps. `timer` is the time until one of its programs goes on.

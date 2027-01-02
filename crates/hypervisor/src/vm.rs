@@ -5,7 +5,7 @@
 use crate::cpus::Cpus;
 use crate::image::Image;
 use crate::memory;
-use crate::module::Compiler;
+use crate::module::{Compiler, Ready};
 use crate::net::{self, Connect, Socket};
 use crate::snapshot::{Pages, Shown, Snapshot, Template, PAGE};
 use crate::{Error, Result, Spawn, Stats};
@@ -108,6 +108,8 @@ struct Functions {
     jit_enable: TypedFunc<(u32, u32, u32, u32, u32, u32), u32>,
     jit_ready: TypedFunc<(u32, u32, u32, u32), u32>,
     jit_suspend: TypedFunc<(), ()>,
+    jit_record: TypedFunc<(), ()>,
+    jit_export: TypedFunc<(), u32>,
     cpus: TypedFunc<u32, ()>,
 }
 
@@ -136,6 +138,8 @@ pub struct Vm {
     paused: Vec<net::Ack>,
     /// All programs wait: the time of the next timer.
     pub idle: Option<Option<Instant>>,
+    /// Threshold of the JIT while its code is recorded
+    recording: Option<u32>,
 }
 
 fn bytes<'a>(caller: &'a mut Caller<'_, Env>, p: u32, n: u32) -> wasmtime::Result<(&'a mut [u8], &'a Arc<Cpus>)> {
@@ -289,6 +293,8 @@ impl Cpu {
             jit_enable: func(&x, s, "jit_enable")?,
             jit_ready: func(&x, s, "jit_ready")?,
             jit_suspend: func(&x, s, "jit_suspend")?,
+            jit_record: func(&x, s, "jit_record")?,
+            jit_export: func(&x, s, "jit_export")?,
             cpus: func(&x, s, "cpus")?,
         };
         let export = |s: &mut Store<Env>, name: &str| x.get_export(s, name).ok_or_else(|| wasmtime::Error::msg(format!("no export {name}")));
@@ -321,13 +327,15 @@ impl Cpu {
     /// size.
     fn link_ready(&mut self, base: u32) -> Result<u32> {
         let env = self.store.data();
-        let c = env.vm.platform.compiler.clone();
+        let ready = env.vm.ready.clone();
         let e = env.exports.clone().expect("instance is complete");
-        if let Some(r) = c.ready() {
-            let missing = base as u64 + r.regions as u64 - e.table.size(&self.store);
+        let mut at = base;
+        for (module, regions) in ready.iter().flat_map(|r| &r.parts) {
+            let start = Global::new(&mut self.store, GlobalType::new(ValType::I32, Mutability::Const), Val::I32(at as i32))?;
+            at += regions;
+            let missing = (at as u64).saturating_sub(e.table.size(&self.store));
             e.table.grow(&mut self.store, missing, Ref::Func(None))?;
-            let start = Global::new(&mut self.store, GlobalType::new(ValType::I32, Mutability::Const), Val::I32(base as i32))?;
-            link(&mut self.store, &e, &r.module, Some(start))?;
+            link(&mut self.store, &e, module, Some(start))?;
         }
         Ok(e.table.size(&self.store) as u32)
     }
@@ -410,7 +418,8 @@ impl Vm {
     /// Boot an empty Ubuntu.
     pub fn boot(platform: Platform, memory: u32, cpus: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
         let module = platform.compiler.base()?;
-        let mut vm = Self::new(platform, &module, 1000.0 - now_ms(), memory, cpus, sink, attach)?;
+        let ready = platform.compiler.ready();
+        let mut vm = Self::new(platform, &module, ready, 1000.0 - now_ms(), memory, cpus, sink, attach)?;
         let image = vm.shared.platform.image.clone();
         let (p, n) = vm.pass(image.index())?;
         if vm.cpu.f.boot.call(&mut vm.cpu.store, (p, n, memory))? != 0 {
@@ -423,7 +432,8 @@ impl Vm {
 
     /// Continue from a snapshot. For the guest, time has passed.
     pub fn restore(platform: Platform, snapshot: &Snapshot, memory: u32, cpus: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
-        let mut vm = Self::new(platform, &snapshot.template.module, snapshot.offset, memory, cpus, sink, attach)?;
+        let t = &snapshot.template;
+        let mut vm = Self::new(platform, &t.module, t.ready.clone(), snapshot.offset, memory, cpus, sink, attach)?;
         let missing = (snapshot.size as u64 / 65536).saturating_sub(vm.cpu.memory.size(&vm.cpu.store));
         if missing > 0 {
             vm.cpu.memory.grow(&mut vm.cpu.store, missing)?;
@@ -441,18 +451,38 @@ impl Vm {
         Ok(vm)
     }
 
-    fn new(platform: Platform, module: &Module, offset: f64, memory: u32, cpus: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
-        let shared = Cpus::new(platform, module.clone(), offset, memory as usize + OVERHEAD, sink, attach);
+    #[allow(clippy::too_many_arguments)]
+    fn new(platform: Platform, module: &Module, ready: Option<Arc<Ready>>, offset: f64, memory: u32, cpus: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
+        let shared = Cpus::new(platform, module.clone(), ready, offset, memory as usize + OVERHEAD, sink, attach);
         let (cpu, map) = memory::create(|| Cpu::new(&shared, 0))?;
         // Without, all CPUs would have to copy the memory.
         shared.set_count(if map.has_image() { cpus } else { 1 });
         let _ = shared.map.set(map);
-        Ok(Vm { cpu, shared, paused: Vec::new(), idle: None })
+        Ok(Vm { cpu, shared, paused: Vec::new(), idle: None, recording: None })
+    }
+
+    /// Keep what is compiled from now on for `take_code`. A place is compiled
+    /// after `threshold` jumps to it.
+    pub fn record_code(&mut self, threshold: u32) -> Result<()> {
+        self.shared.stop();
+        catch_up(&mut self.cpu.store)?;
+        self.recording = Some(threshold);
+        self.cpu.f.jit_suspend.call(&mut self.cpu.store, ())?;
+        self.start_jit()?;
+        Ok(self.cpu.f.jit_record.call(&mut self.cpu.store, ())?)
+    }
+    /// A module like that of scripts/precompile.mjs
+    pub fn take_code(&mut self) -> Result<Vec<u8>> {
+        let n = self.cpu.f.jit_export.call(&mut self.cpu.store, ())? as usize;
+        let p = self.cpu.f.out_ptr.call(&mut self.cpu.store, ())? as usize;
+        let all = self.cpu.memory.data(&self.cpu.store);
+        Ok(all.get(p..p + n).ok_or_else(|| Error::Vm("bad pointer".into()))?.to_vec())
     }
 
     /// The others have to be away.
     fn start_jit(&mut self) -> Result<()> {
-        let (threshold, c) = (self.shared.platform.jit, self.shared.platform.compiler.clone());
+        let ready = self.shared.ready.clone();
+        let threshold = self.recording.unwrap_or(self.shared.platform.jit);
         let table = self.cpu.store.data().exports.as_ref().expect("instance is complete").table;
         let size = table.size(&self.cpu.store) as u32;
         // What was compiled in advance stays linked for a VM that goes on.
@@ -468,10 +498,10 @@ impl Vm {
         self.shared.modules.store(0, Ordering::Release);
         self.cpu.store.data_mut().linked = 0;
         let size = if first { self.cpu.link_ready(base)? } else { size };
-        let (tail, fma) = (1, c.fma as u32);
-        let id = c.ready().map_or(0, |r| r.id);
+        let (tail, fma) = (1, self.shared.platform.compiler.fma as u32);
+        let id = ready.as_ref().map_or(0, |r| r.id);
         let same = self.cpu.f.jit_enable.call(&mut self.cpu.store, (threshold, tail, fma, size, id, base))? != 0;
-        if let Some(r) = c.ready().filter(|_| !same) {
+        if let Some(r) = ready.filter(|_| !same) {
             let (p, n) = self.pass(&r.list)?;
             if self.cpu.f.jit_ready.call(&mut self.cpu.store, (p, n, base, id))? == 0 {
                 return Err(Error::Invalid("the code was made by another version".into()));
@@ -702,7 +732,7 @@ impl Vm {
         self.settle(1)?;
         let (vm, all) = (&self.shared, self.cpu.memory.data(&self.cpu.store));
         let pids = vm.state().pids.iter().copied().collect();
-        Template::new(&vm.platform.compiler, all, vm.offset + now_ms(), pids)
+        Template::new(&vm.platform.compiler, vm.ready.clone(), all, vm.offset + now_ms(), pids)
     }
 
     /// Bytes of host memory that only this VM uses.

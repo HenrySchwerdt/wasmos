@@ -47,6 +47,10 @@ pub fn pool() -> &'static mut Pool {
 }
 
 impl Pool {
+    pub fn code_pages(&mut self) -> impl Iterator<Item = &mut CodePage> {
+        self.meta.iter_mut().filter_map(|m| m.code.as_deref_mut())
+    }
+
     fn grow(&mut self) {
         let layout = std::alloc::Layout::from_size_align(CHUNK * PAGE, PAGE).unwrap();
         let p = unsafe { std::alloc::alloc_zeroed(layout) };

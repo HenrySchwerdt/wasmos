@@ -22,6 +22,8 @@ const MB: usize = 1 << 20;
 const TICK: Duration = Duration::from_millis(500);
 /// At most this part of the time goes into measuring memory.
 const MEASURE: u32 = 50;
+/// Jumps to a place before it is part of what `learn` keeps
+const LEARN: u32 = 1000;
 /// What a VM is expected to need at first when it wakes up
 const AWAKE: usize = 4 * MB;
 
@@ -39,6 +41,8 @@ pub struct Options {
     pub idle: Duration,
     /// Shell command that prepares the default template
     pub setup: String,
+    /// Shell commands for `learn`, for the default template
+    pub learn: String,
     /// Jumps to a place before it is compiled; 0 interprets only.
     pub jit: u32,
     /// Guest code that was compiled in advance, from scripts/precompile.mjs.
@@ -61,6 +65,7 @@ impl Options {
             // What common programs need is then shared by all VMs. They have to
             // start twice until the kernel keeps their adjusted data.
             setup: SETUP.into(),
+            learn: String::new(),
             // Compiling takes longer than in a browser, so less of it pays off.
             jit: 6000,
             code: None,
@@ -731,7 +736,7 @@ impl Hypervisor {
     /// Call this in a tokio runtime with time and I/O; it is used for timers and
     /// connections. VMs run in threads of their own.
     pub async fn new(options: Options) -> Result<Self> {
-        let Options { wasm, image, connect, threads, memory, idle, setup, jit, code, cache } = options;
+        let Options { wasm, image, connect, threads, memory, idle, setup, learn, jit, code, cache } = options;
         let dir = cache.clone();
         let (compiler, image) = blocking(move || {
             let image = Image::new(image, dir.as_deref()).map_err(|e| Error::Image(e.to_string()))?;
@@ -756,6 +761,9 @@ impl Hypervisor {
         let housekeeper = tokio::spawn(housekeep(Arc::downgrade(&inner), idle));
         let hv = Self { inner, housekeeper };
         hv.template("ubuntu", &setup).await?;
+        if !learn.is_empty() {
+            hv.learn("ubuntu", &learn).await?;
+        }
         Ok(hv)
     }
 
@@ -795,6 +803,87 @@ impl Hypervisor {
         }
         all.insert(name.into(), Arc::new(t));
         Ok(())
+    }
+
+    /// Give the VMs of a template fast code from the start, for what `commands`
+    /// do. A VM that is thrown away runs them a few times, so they have to work
+    /// more than once. VMs that exist already stay as they are.
+    pub async fn learn(&self, name: &str, commands: &str) -> Result<()> {
+        let hv = &self.inner;
+        let old = hv.find_template(name)?;
+        let (platform, text, dir, engine) = (hv.platform.clone(), commands.to_string(), hv.cache.clone(), hv.engine()?);
+        if platform.jit == 0 {
+            return Ok(());
+        }
+        if old.learned.is_some() {
+            return Err(Error::Invalid(format!("template {name} has learned already")));
+        }
+        let (t, c, d) = (old.clone(), platform.compiler.clone(), dir.clone());
+        let saved = blocking(move || {
+            let before = t.ready.as_ref().map_or(0, |r| r.id) as u64;
+            let file = d.map(|d| d.join(format!("{:016x}", c.hash(&[text.as_bytes(), &[engine, t.id(), before].map(u64::to_le_bytes).concat()]))));
+            // SAFETY: only `save` writes there, as the option asks for.
+            let t = file.as_ref().and_then(|p| unsafe { Template::load(&c, p) });
+            Ok((t, file))
+        });
+        let t = match saved.await? {
+            (Some(t), _) => t,
+            (None, file) => {
+                let code = self.record(name, &old, commands).await?;
+                let c = platform.compiler.clone();
+                let t = blocking(move || old.with_code(&c, code, dir.as_deref())).await?;
+                let learned = t.learned.clone();
+                // A VM that starts and stops again leaves the code in place.
+                self.copy(name, t.into(), move |vm| {
+                    let mut t = vm.template()?;
+                    t.learned = learned;
+                    if let Some(path) = file {
+                        t.save(&path)?;
+                    }
+                    Ok(t)
+                })
+                .await?
+            }
+        };
+        hv.templates.lock().unwrap().insert(name.into(), Arc::new(t));
+        Ok(())
+    }
+
+    /// The code that `commands` run most, as a module
+    async fn record(&self, name: &str, t: &Arc<Template>, commands: &str) -> Result<Vec<u8>> {
+        let life = Life::Asleep(t.start(now_ms()), None);
+        let vm = Vm(Machine::new(&self.inner, format!("learn/{name}"), name.into(), Limits { memory: 1024 * MB, ..Limits::default() }, life));
+        let run = async {
+            // The first time shows what there is; then regions are complete at
+            // once.
+            for turn in 0..3 {
+                let r = vm.exec(commands).await?;
+                if r.code != 0 {
+                    return Err(Error::Invalid(format!("the commands ended with {}: {}", r.code, String::from_utf8_lossy(&r.stderr))));
+                }
+                if turn == 0 {
+                    vm.call(|vm| vm.record_code(LEARN)).await?;
+                }
+            }
+            vm.call(|vm| vm.take_code()).await
+        };
+        let code = run.await;
+        vm.remove().await;
+        code
+    }
+
+    async fn copy<T: Send + 'static>(&self, name: &str, t: Arc<Template>, make: impl FnOnce(vm::Vm) -> Result<T> + Send + 'static) -> Result<T> {
+        let m = Machine::new(&self.inner, format!("learn/{name}"), name.into(), Limits::default(), Life::Asleep(t.start(now_ms()), None));
+        let vm = async {
+            let mut life = m.life.lock().await;
+            m.wake(&mut life).await?.call(|slot| slot.take().ok_or(Error::Gone)).await
+        };
+        let r = match vm.await {
+            Ok(vm) => blocking(move || make(vm)).await,
+            Err(e) => Err(e),
+        };
+        Vm(m).remove().await;
+        r
     }
 
     async fn build(&self, name: &str, setup: &str, file: Option<PathBuf>) -> Result<Template> {

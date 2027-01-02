@@ -1,6 +1,6 @@
 //! Templates, and what a VM changed since it was made from one.
 
-use crate::module::Compiler;
+use crate::module::{Compiler, Ready};
 use crate::{Error, Result};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,20 +25,32 @@ pub struct Template {
     pub clock: f64,
     pub pids: Vec<i32>,
     id: OnceLock<u64>,
+    /// Code that its VMs have from the start
+    pub ready: Option<Arc<Ready>>,
+    /// The part of it that `learn` added, to make it again elsewhere
+    pub learned: Option<Arc<Vec<u8>>>,
 }
 
 impl Template {
-    pub fn new(compiler: &Compiler, all: &[u8], clock: f64, pids: Vec<i32>) -> Result<Self> {
-        Self::with(compiler, compiler.with_memory(all)?, clock, pids)
+    pub fn new(compiler: &Compiler, ready: Option<Arc<Ready>>, all: &[u8], clock: f64, pids: Vec<i32>) -> Result<Self> {
+        Self::with(compiler, ready, compiler.with_memory(all)?, clock, pids)
     }
 
-    fn with(compiler: &Compiler, module: Module, clock: f64, pids: Vec<i32>) -> Result<Self> {
+    /// The same machine, whose VMs have the code of a recording.
+    pub fn with_code(&self, compiler: &Compiler, code: Vec<u8>, cache: Option<&Path>) -> Result<Self> {
+        let ready = compiler.more_ready(&code, cache)?;
+        let mut t = Self::with(compiler, Some(ready), self.module.clone(), self.clock, self.pids.clone())?;
+        t.learned = Some(Arc::new(code));
+        Ok(t)
+    }
+
+    fn with(compiler: &Compiler, ready: Option<Arc<Ready>>, module: Module, clock: f64, pids: Vec<i32>) -> Result<Self> {
         let mut pristine = Store::new(&compiler.engine, ());
         let mut linker = Linker::new(&compiler.engine);
         linker.define_unknown_imports_as_traps(&module)?;
         let x = linker.instantiate(&mut pristine, &module)?;
         let memory = x.get_memory(&mut pristine, "memory").ok_or_else(|| Error::Vm("no memory".into()))?;
-        Ok(Self { module, pristine, memory, clock, pids, id: OnceLock::new() })
+        Ok(Self { module, pristine, memory, clock, pids, id: OnceLock::new(), ready, learned: None })
     }
 
     /// The whole memory
@@ -62,7 +74,8 @@ impl Template {
         let state = format!("{} {}", self.clock, pids.join(" "));
         std::fs::create_dir_all(path.parent().expect("it is in a directory")).map_err(io)?;
         // Files appear complete and never change. The small one comes last.
-        for (ext, d) in [("cwasm", self.module.serialize()?), ("state", state.into_bytes())] {
+        let code = self.learned.iter().map(|c| ("wasm", c.to_vec()));
+        for (ext, d) in code.chain([("cwasm", self.module.serialize()?), ("state", state.into_bytes())]) {
             static COUNT: AtomicU32 = AtomicU32::new(0);
             let new = path.with_extension(format!("{ext}.{}.{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
             std::fs::write(&new, d).and_then(|()| std::fs::rename(&new, path.with_extension(ext))).map_err(io)?;
@@ -77,7 +90,11 @@ impl Template {
         let clock = state.next()?.parse().ok()?;
         let pids = state.map(|p| p.parse().ok()).collect::<Option<_>>()?;
         // Made by another version, or for another CPU: it has to be made again.
-        Self::with(compiler, compiler.load(&path.with_extension("cwasm")).ok()?, clock, pids).ok()
+        let t = Self::with(compiler, compiler.ready(), compiler.load(&path.with_extension("cwasm")).ok()?, clock, pids).ok()?;
+        match std::fs::read(path.with_extension("wasm")) {
+            Ok(code) => t.with_code(compiler, code, path.parent()).ok(),
+            Err(_) => Some(t),
+        }
     }
 
     fn page(&self, n: usize) -> &[u8] {
@@ -280,7 +297,7 @@ mod tests {
         for n in (3..900).filter(|n| n % 7 != 0) {
             image[n * PAGE + n] = n as u8 | 1;
         }
-        let t = Arc::new(Template::new(&compiler, &image, 0.0, Vec::new()).unwrap());
+        let t = Arc::new(Template::new(&compiler, None, &image, 0.0, Vec::new()).unwrap());
         assert!(t.memory.data(&t.pristine) == image);
         let instance = |grow| {
             let mut s = Store::new(&compiler.engine, ());

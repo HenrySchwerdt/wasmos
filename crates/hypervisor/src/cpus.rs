@@ -5,6 +5,7 @@
 //! nothing is left for them.
 
 use crate::memory::Map;
+use crate::module::Ready;
 use crate::net::{self, Socket};
 use crate::vm::{Cpu, Event, Platform, Step};
 use crate::{Error, Result};
@@ -86,6 +87,7 @@ pub struct State {
 pub struct Cpus {
     pub platform: Platform,
     pub module: Module,
+    pub ready: Option<Arc<Ready>>,
     /// Clock of the guest minus the shared one.
     pub offset: f64,
     pub attach: net::Attach,
@@ -110,10 +112,11 @@ pub struct Cpus {
 
 impl Cpus {
     /// The first CPU has the lock.
-    pub fn new(platform: Platform, module: Module, offset: f64, memory: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Arc<Self> {
+    pub fn new(platform: Platform, module: Module, ready: Option<Arc<Ready>>, offset: f64, memory: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Arc<Self> {
         let r = Self {
             platform,
             module,
+            ready,
             offset,
             attach,
             bytes: AtomicUsize::new(memory),
