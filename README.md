@@ -63,7 +63,8 @@ The hypervisor spreads VMs over threads. They share CPU time by `weight`, and
 `cpus` caps one VM. In the Rust hypervisor a VM with more than one, such as
 `cpus: 4.0`, runs several of its programs at the same time, and only takes more
 threads while it has work for them. Threads of one program still share one
-core. `memory` is a hard limit that includes the VM's files:
+core. The Rust hypervisor also compiles hot code on another thread while the
+program goes on; the VM pays for that time too. `memory` is a hard limit that includes the VM's files:
 writes fail above it, or the largest process is killed. `apt-get install` needs
 about 512 MB.
 

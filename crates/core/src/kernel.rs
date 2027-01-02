@@ -547,15 +547,15 @@ impl Kernel {
     /// platforms stop the clock while code runs, so time alone is not enough.
     pub fn run(&mut self, slice_ns: u64, turns: u32) -> Status {
         // SAFETY: there is no other CPU.
-        unsafe { Self::run_on(self, 0, false, slice_ns, turns) }
+        unsafe { Self::run_on(self, 0, false, 0, slice_ns, turns) }
     }
 
     /// The same for one of several CPUs; `others` if more of them are busy.
     ///
     /// # Safety
     /// This CPU must have the lock. While programs run, others use the kernel.
-    pub unsafe fn run_on(this: *mut Kernel, cpu: usize, others: bool, slice_ns: u64, turns: u32) -> Status {
-        smp().enter(cpu, others);
+    pub unsafe fn run_on(this: *mut Kernel, cpu: usize, others: bool, late: u32, slice_ns: u64, turns: u32) -> Status {
+        smp().enter(cpu, others, late);
         let r = Self::slice(this, cpu, slice_ns, turns);
         smp().leave(cpu);
         r

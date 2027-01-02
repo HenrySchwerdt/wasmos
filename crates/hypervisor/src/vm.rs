@@ -193,12 +193,12 @@ pub fn linker(engine: &wasmtime::Engine) -> Result<LinkerPre> {
             s.end();
         }
     })?;
-    l.func_wrap("host", "jit", |mut c: Caller<Env>, p: u32, n: u32, size: u32| install(&mut c, p, n, size).is_ok() as u32)?;
+    l.func_wrap("host", "jit", |mut c: Caller<Env>, p: u32, n: u32, size: u32| install(&mut c, p, n, size).unwrap_or(0))?;
     l.func_wrap("host", "lock", |mut c: Caller<Env>| -> wasmtime::Result<u32> {
         let (vm, cpu) = (c.data().vm.clone(), c.data().cpu);
         vm.lock(cpu);
         catch_up(&mut c)?;
-        Ok(cpu as u32 | (vm.stops(cpu) as u32) << 8)
+        Ok(cpu as u32 | (vm.stops(cpu) as u32) << 8 | late(&c) << 9)
     })?;
     l.func_wrap("host", "unlock", |c: Caller<Env>| c.data().vm.unlock())?;
     l.func_wrap("host", "wake", |c: Caller<Env>, cpus: u32, stacks: u32| {
@@ -212,15 +212,22 @@ pub fn linker(engine: &wasmtime::Engine) -> Result<LinkerPre> {
 pub struct LinkerPre(Linker<Env>);
 
 /// Compile guest code and link it, which fills in its table entries.
-fn install(c: &mut Caller<Env>, p: u32, n: u32, size: u32) -> wasmtime::Result<()> {
+fn install(c: &mut Caller<Env>, p: u32, n: u32, size: u32) -> wasmtime::Result<u32> {
     let vm = c.data().vm.clone();
-    let module = vm.platform.compiler.guest(bytes(c, p, n)?.0)?;
-    let mut code = vm.code.lock().unwrap();
-    code.bytes += module.image_range().end as usize - module.image_range().start as usize;
-    code.modules.push((module, size));
-    vm.modules.store(code.modules.len(), Ordering::Release);
-    drop(code);
-    catch_up(c)
+    let code = bytes(c, p, n)?.0;
+    let compiler = &vm.platform.compiler;
+    let module = if vm.wait_for_code.load(Ordering::Relaxed) { Some(compiler.guest(code)?) } else { compiler.known(code) };
+    if !module.is_some_and(|m| vm.add_code(m, size)) {
+        vm.compile(code.to_vec(), size);
+    }
+    catch_up(&mut *c)?;
+    Ok(if late(c) == 0 { 1 } else { 2 })
+}
+
+/// Modules that this CPU still has to link
+fn late(c: &impl wasmtime::AsContext<Data = Env>) -> u32 {
+    let c = c.as_context();
+    (c.data().vm.expected.load(Ordering::Acquire) - c.data().linked) as u32
 }
 
 /// Learn what the other CPUs did: how large the memory is, and new code.
@@ -396,7 +403,8 @@ impl Cpu {
         self.load_chunks()?;
         let (vm, cpu) = (self.store.data().vm.clone(), self.store.data().cpu);
         let others = vm.others(cpu) as u32;
-        let r = self.f.run.call(&mut self.store, (SLICE, u32::MAX, cpu as u32 | others << 8))?;
+        let what = cpu as u32 | others << 8 | late(&self.store) << 9;
+        let r = self.f.run.call(&mut self.store, (SLICE, u32::MAX, what))?;
         if self.load_chunks()? || r == -1.0 {
             return Ok(Step::Again);
         }
@@ -467,6 +475,7 @@ impl Vm {
         self.shared.stop();
         catch_up(&mut self.cpu.store)?;
         self.recording = Some(threshold);
+        self.shared.wait_for_code.store(true, Ordering::Relaxed);
         self.cpu.f.jit_suspend.call(&mut self.cpu.store, ())?;
         self.start_jit()?;
         Ok(self.cpu.f.jit_record.call(&mut self.cpu.store, ())?)
@@ -492,10 +501,9 @@ impl Vm {
             if first {
                 code.base = size;
             }
-            code.modules = Vec::new();
+            self.shared.forget_code(&mut code);
             (code.base, first)
         };
-        self.shared.modules.store(0, Ordering::Release);
         self.cpu.store.data_mut().linked = 0;
         let size = if first { self.cpu.link_ready(base)? } else { size };
         let (tail, fma) = (1, self.shared.platform.compiler.fma as u32);

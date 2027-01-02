@@ -36,10 +36,12 @@ pub struct Smp {
     pub me: usize,
     /// Goes up whenever something is given up that others may still read.
     epoch: u64,
+    /// Modules that the host has compiled. A CPU that comes back links them.
+    compiled: u32,
     one: [One; MAX],
 }
 
-static mut SMP: Smp = Smp { count: 1, live: false, me: 0, epoch: 1, one: [One { inside: false, stop: false, linked: 0, since: 0 }; MAX] };
+static mut SMP: Smp = Smp { count: 1, live: false, me: 0, epoch: 1, compiled: 0, one: [One { inside: false, stop: false, linked: 0, since: 0 }; MAX] };
 
 #[inline(always)]
 pub fn smp() -> &'static mut Smp {
@@ -48,10 +50,13 @@ pub fn smp() -> &'static mut Smp {
 }
 
 impl Smp {
-    /// A CPU begins a slice. The host has the lock for it.
-    pub fn enter(&mut self, me: usize, others: bool) {
+    /// A CPU begins a slice. The host has the lock for it. `late` is the
+    /// number of modules that the host has yet to link.
+    pub fn enter(&mut self, me: usize, others: bool, late: u32) {
         self.me = me;
-        self.one[me] = One { inside: true, stop: false, linked: jit().modules, since: 0 };
+        self.one[me] = One { inside: true, stop: false, linked: 0, since: 0 };
+        self.has_linked(late);
+        jit().publish();
         self.live = others || me != 0;
     }
     pub fn leave(&mut self, me: usize) {
@@ -83,11 +88,12 @@ impl Smp {
     }
     /// Modules that all CPUs have which might run compiled code.
     pub fn linked(&self) -> u32 {
-        self.one.iter().filter(|o| o.inside).map(|o| o.linked).min().unwrap_or(u32::MAX)
+        self.one.iter().filter(|o| o.inside).map(|o| o.linked).min().unwrap_or(self.compiled)
     }
-    /// The one who holds the lock has just linked everything.
-    pub fn has_linked(&mut self, modules: u32) {
-        self.one[self.me].linked = modules;
+    /// The one who holds the lock has just linked all but the last few.
+    pub fn has_linked(&mut self, late: u32) {
+        self.compiled = jit().modules - late;
+        self.one[self.me].linked = self.compiled;
     }
 }
 
@@ -99,8 +105,8 @@ pub fn lock() {
     let r = host().lock();
     let s = smp();
     s.me = r as usize & 255;
-    s.one[s.me].stop |= r >> 8 != 0;
-    s.has_linked(jit().modules);
+    s.one[s.me].stop |= r >> 8 & 1 != 0;
+    s.has_linked(r >> 9);
     jit().publish();
 }
 #[cold]

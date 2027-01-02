@@ -1,7 +1,7 @@
 //! A VM while it is awake: what the threads of the scheduler run.
 
 use crate::scheduler::{Run, Scheduler};
-use crate::cpus::Cpus;
+use crate::cpus::{Cpus, COMPILER};
 use crate::vm::{Step, Vm};
 use crate::{Error, Result};
 use std::collections::VecDeque;
@@ -111,6 +111,9 @@ impl Core {
     /// One slice of another CPU than the first
     fn help(&self, cpu: usize) -> Step {
         let Some(cpus) = self.cpus.lock().unwrap().clone() else { return Step::Wait };
+        if cpu == COMPILER {
+            return if cpus.compile_next() { Step::Again } else { Step::Wait };
+        }
         let r = catch_unwind(AssertUnwindSafe(|| cpus.help(cpu, self.stopped())));
         let (step, first) = r.unwrap_or_else(|_| Err(Error::Vm("internal error".into()))).unwrap_or_else(|e| {
             // The first CPU tells everyone.

@@ -162,6 +162,11 @@ impl Compiler {
         Ok(Module::new(&self.engine, replace_memory(&self.wasm, memory)?)?)
     }
 
+    /// The same if it was compiled already
+    pub fn known(&self, code: &[u8]) -> Option<Module> {
+        self.guest.get(code)
+    }
+
     /// Code that the JIT made. VMs from the same template often make the same.
     pub fn guest(&self, code: &[u8]) -> wasmtime::Result<Module> {
         if let Some(m) = self.guest.get(code) {

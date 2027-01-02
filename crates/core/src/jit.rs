@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{offset_of, size_of};
 
 /// Increase it when regions change in a way that `abi` does not notice.
-const VERSION: usize = 5;
+const VERSION: usize = 6;
 /// Instructions per region.
 const MAX_INSNS: usize = 300;
 const MAX_PAGES: usize = 12;
@@ -36,7 +36,9 @@ const SHORT: usize = 40;
 /// Jump targets with less than this part of the threshold are left out.
 const HOT: u16 = 6;
 /// Bytes that a group of accesses covers at most.
-const GROUP: i32 = 1024;
+const GROUP: i64 = 1024;
+/// The same when it gets larger for an access that may not happen
+const FAR: i64 = 256;
 /// Pages that loops remember, by base register.
 const MAX_SPOTS: usize = 12;
 /// Known return points that a `ret` compares with.
@@ -53,7 +55,14 @@ const OWN: u16 = 1 << 15;
 const NO_FUNC: u32 = u32::MAX;
 
 /// Installs a module: its bytes and the table size that it needs.
-pub type Install = fn(&[u8], u32) -> bool;
+pub type Install = fn(&[u8], u32) -> Installed;
+pub enum Installed {
+    Failed,
+    /// This CPU can run it.
+    Now,
+    /// The host compiles it while the guest goes on, see `Smp`.
+    Later,
+}
 
 /// Why a region ended
 #[derive(PartialEq, Eq)]
@@ -484,12 +493,15 @@ impl Jit {
         let code: Vec<&[u8]> = q.iter().map(|q| &q.code[..]).collect();
         let index: Vec<u32> = q.iter().map(|q| q.index).collect();
         let module = module(&code, Some(&index));
-        if !install(&module, self.next_index) {
+        let installed = install(&module, self.next_index);
+        if let Installed::Failed = installed {
             self.install = None;
             return;
         }
         self.modules += 1;
-        smp().has_linked(self.modules);
+        if let Installed::Now = installed {
+            smp().has_linked(0);
+        }
         self.pending.extend(q.into_iter().map(|q| (self.modules, q)));
         self.publish();
     }
@@ -551,7 +563,7 @@ impl Jit {
         let i = page.jit.entries.get(&(slot as u16)).map_or(page.slots[slot], |e| e.0);
         let (sz, _) = size(i.op)?;
         let cut = i32::try_from(boundary.wrapping_sub(cpu.x[i.rs1 as usize]) as i64).ok()?;
-        if cut <= i.imm - GROUP || cut >= i.imm + GROUP || (i.imm + 1..i.imm + sz).contains(&cut) {
+        if (cut as i64 - i.imm as i64).abs() >= GROUP || (i.imm + 1..i.imm + sz).contains(&cut) {
             return None;
         }
         let c = page.jit.cuts.entry(slot as u16).or_default();
@@ -886,14 +898,43 @@ enum Label {
     Other,
 }
 
-/// A run of accesses through an unchanged base register, translated once.
+/// What a register holds: the result of one instruction or the register at the
+/// start of a block, by number, plus an offset. Where two registers have the
+/// same number, they differ by these offsets only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Value {
+    root: u32,
+    offset: i64,
+}
+impl Value {
+    fn plus(self, n: i64) -> Self {
+        Value { offset: self.offset.wrapping_add(n), ..self }
+    }
+}
+/// The root of constants, and that of distances from PVA
+const ZERO: u32 = 0;
+const HERE: u32 = 1;
+
+/// Accesses that use one translation: the first of them runs before all
+/// others, and their addresses have the same root.
 struct Group {
-    min: i32,
-    end: i32,
+    /// Offsets from the root
+    min: i64,
+    end: i64,
     write: bool,
-    first: usize,
-    last: usize,
+    /// The block of the first one
+    block: usize,
+    count: u32,
     local: u32,
+}
+
+/// A group that an access belongs to, and where
+#[derive(Clone, Copy)]
+struct Member {
+    group: usize,
+    first: bool,
+    /// Offset of the access from the root
+    at: i64,
 }
 
 /// Bring exits in an order in which many are a part of the one before.
@@ -969,6 +1010,9 @@ struct Compiler<'a> {
     in_loop: Vec<bool>,
     /// Blocks of each loop, by its first
     loops: BTreeMap<usize, BTreeSet<usize>>,
+    groups: Vec<Group>,
+    /// By block and instruction
+    members: Vec<Vec<Option<Member>>>,
     spots: BTreeMap<(u8, bool), Spot>,
     /// Does the current block use them?
     near: bool,
@@ -1068,6 +1112,30 @@ fn effects(i: &Insn) -> (u64, u64) {
             }
         }
         _ => (x(a) | x(b), x(rd)),
+    }
+}
+
+/// What an instruction does to the values of `Compiler::values`. New ones get
+/// numbers from `root` on.
+fn step(v: &mut [Value; 33], s: i64, i: &Insn, root: u32) {
+    let new = match i.op {
+        Op::Addi => Some(v[i.rs1 as usize & 31].plus(i.imm as i64)),
+        Op::Lui => Some(Value { root: ZERO, offset: i.imm as i64 }),
+        Op::Auipc | Op::PcRel => Some(Value { root: HERE, offset: s * 2 + i.imm as i64 }),
+        _ => None,
+    };
+    let defs = effects(i).1 as u32;
+    for (r, v) in v.iter_mut().enumerate().take(32) {
+        if defs >> r & 1 == 1 {
+            *v = new.unwrap_or(Value { root: root + r as u32, offset: 0 });
+        }
+    }
+    let same = match i.op {
+        Op::Fp => !matches!(i.imm as u32 >> 2 & 31, 1 | 9),
+        o => !raw(o) || matches!(o, Op::Csr | Op::VSet | Op::VArith),
+    };
+    if !same {
+        v[32] = Value { root: root + 32, offset: 0 };
     }
 }
 
@@ -1239,6 +1307,8 @@ impl Compiler<'_> {
             head: Vec::new(),
             in_loop: Vec::new(),
             loops: BTreeMap::new(),
+            groups: Vec::new(),
+            members: Vec::new(),
             spots: BTreeMap::new(),
             near: false,
             loads: Vec::new(),
@@ -1640,6 +1710,7 @@ impl Compiler<'_> {
         self.page_base = next;
         next += self.pages.len() as u32;
         self.h_base = next;
+        self.find_groups();
         for s in self.spots.values() {
             // not within 4096 bytes of any address
             self.c.i64(1 << 62).set(s.page);
@@ -1853,12 +1924,12 @@ impl Compiler<'_> {
         self.near = self.in_loop[b];
         self.vector_block(b);
         let insns = std::mem::take(&mut self.blocks[b].insns);
-        let (groups, member) = self.groups(&insns);
+        let members = std::mem::take(&mut self.members[b]);
         (self.valid, self.dirty) = (self.valid_in[b], self.dirty_in[b]);
         for (n, (s, i)) in insns.iter().enumerate() {
             let missing = needs(i) & !self.valid;
             self.load(missing);
-            self.one(n, *s, i, &groups, member[n]);
+            self.one(*s, i, members[n]);
             let d = effects(i).1;
             self.valid |= missing | d;
             self.dirty |= d;
@@ -1919,63 +1990,122 @@ impl Compiler<'_> {
         self.page(d).and_then(|p| unsafe { (*p).jit.cuts.get(&n) }).map_or(Vec::new(), |c| c.at.clone())
     }
 
-    /// Find accesses that share a base register and a page.
-    fn groups(&mut self, insns: &[(i64, Insn)]) -> (Vec<Group>, Vec<Option<usize>>) {
-        let mut groups: Vec<Group> = Vec::new();
-        let mut member = vec![None; insns.len()];
-        let mut open: [Vec<usize>; 32] = Default::default();
-        let mut cuts: [Vec<i32>; 32] = Default::default();
-        for (n, (s, i)) in insns.iter().enumerate() {
-            if raw(i.op) && !matches!(i.op, Op::Csr | Op::VSet | Op::VArith) {
-                open = Default::default();
-            }
-            if let Some((sz, write)) = size(i.op) {
-                let base = i.rs1 as usize;
-                if base != 0 {
-                    for c in self.cuts(*s) {
-                        if !cuts[base].contains(&c) {
-                            cuts[base].push(c);
+    /// The values of all integer registers and, last, of the memory at the
+    /// start of each block. The root of memory changes where something else
+    /// than a store may have changed translations.
+    fn values(&self, first: &[u32]) -> Vec<[Value; 33]> {
+        let n = self.blocks.len();
+        let at_start = |b: usize| -> [Value; 33] {
+            std::array::from_fn(|r| Value { root: if r == 0 { ZERO } else { 2 + (33 * b + r) as u32 }, offset: 0 })
+        };
+        let mut known: Vec<Option<[Value; 33]>> = vec![None; n];
+        known[0] = Some(at_start(0));
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &self.order {
+                let Some(mut v) = known[b] else { continue };
+                for (k, (s, i)) in self.blocks[b].insns.iter().enumerate() {
+                    step(&mut v, *s, i, first[b] + 33 * k as u32);
+                }
+                for t in self.succ(b) {
+                    let new = match &known[t] {
+                        None => v,
+                        Some(old) => {
+                            let other = at_start(t);
+                            std::array::from_fn(|r| if old[r] == v[r] { v[r] } else { other[r] })
                         }
-                    }
-                    let fits = |g: &usize| {
-                        let (min, end) = (groups[*g].min.min(i.imm), groups[*g].end.max(i.imm + sz));
-                        end - min <= GROUP && !cuts[base].iter().any(|c| min < *c && *c < end)
                     };
-                    let g = open[base].iter().copied().rfind(fits).unwrap_or_else(|| {
-                        groups.push(Group { min: i.imm, end: i.imm + sz, write, first: n, last: n, local: 0 });
-                        open[base].push(groups.len() - 1);
-                        groups.len() - 1
-                    });
-                    let e = &mut groups[g];
-                    e.min = e.min.min(i.imm);
-                    e.end = e.end.max(i.imm + sz);
-                    e.write |= write;
-                    e.last = n;
-                    member[n] = Some(g);
-                }
-            }
-            let d = effects(i).1 as u32;
-            for (r, o) in open.iter_mut().enumerate() {
-                if d >> r & 1 == 1 {
-                    o.clear();
-                    cuts[r].clear();
+                    if known[t] != Some(new) {
+                        known[t] = Some(new);
+                        changed = true;
+                    }
                 }
             }
         }
-        let mut k = 0;
-        for g in groups.iter_mut() {
-            if g.first != g.last {
-                g.local = self.h_base + k;
-                k += 1;
-            }
+        known.into_iter().enumerate().map(|(b, v)| v.unwrap_or_else(|| at_start(b))).collect()
+    }
+
+    /// Find accesses that can use the translation of another one.
+    fn find_groups(&mut self) {
+        // Numbers for values: two fixed ones, 33 for the start of each block,
+        // then 33 for each instruction
+        let n = self.blocks.len();
+        let mut next = 2 + 33 * n as u32;
+        let mut numbers = Vec::new();
+        for b in &self.blocks {
+            numbers.push(next);
+            next += 33 * b.insns.len() as u32;
         }
-        self.h_used = self.h_used.max(k);
-        for m in member.iter_mut() {
-            if m.is_some_and(|g| groups[g].local == 0) {
-                *m = None;
+        let start = self.values(&numbers);
+        self.members.resize_with(n, Vec::new);
+        // Accesses of each block: number, address, size, write; and the memory
+        let mut all: Vec<Vec<(usize, Value, i64, bool, u32)>> = vec![Vec::new(); n];
+        let mut cuts: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
+        for b in self.order.clone() {
+            let insns = std::mem::take(&mut self.blocks[b].insns);
+            let mut v = start[b];
+            for (k, (s, i)) in insns.iter().enumerate() {
+                let access = match size(i.op) {
+                    Some((size, write)) => Some((v[i.rs1 as usize & 31], i.imm as i64, size as i64, write)),
+                    None if i.op == Op::LdPcRel => Some((Value { root: HERE, offset: s * 2 }, i.imm as i64, 8, false)),
+                    None => None,
+                };
+                if let Some((base, imm, size, write)) = access {
+                    if base.root != ZERO {
+                        if base.root != HERE {
+                            let c = cuts.entry(base.root).or_default();
+                            c.extend(self.cuts(*s).iter().map(|c| base.offset.wrapping_add(*c as i64)));
+                        }
+                        all[b].push((k, base.plus(imm), size, write, v[32].root));
+                    }
+                }
+                step(&mut v, *s, i, numbers[b] + 33 * k as u32);
             }
+            self.members[b] = vec![None; insns.len()];
+            self.blocks[b].insns = insns;
         }
-        (groups, member)
+        // Blocks with the groups that were there before: a block comes after
+        // all that dominate it.
+        let mut work = vec![(0, Vec::<(u32, u32, usize)>::new())];
+        while let Some((b, mut open)) = work.pop() {
+            for (k, v, size, write, memory) in std::mem::take(&mut all[b]) {
+                let none = Vec::new();
+                let cuts = cuts.get(&v.root).unwrap_or(&none);
+                let fits = |g: &&(u32, u32, usize)| {
+                    if (g.0, g.1) != (v.root, memory) {
+                        return false;
+                    }
+                    let g = &self.groups[g.2];
+                    let (min, end) = (g.min.min(v.offset), g.end.max(v.offset.wrapping_add(size)));
+                    let here = g.block == b;
+                    // A store that may not happen must not ask for a page that
+                    // can be written to.
+                    (g.write || !write || here)
+                        && end > min
+                        && ((min, end) == (g.min, g.end) || end - min <= if here { GROUP } else { FAR })
+                        && !cuts.iter().any(|c| min < *c && *c < end)
+                        && (v.root != HERE || min >> 12 == (end - 1) >> 12)
+                };
+                let found = open.iter().rfind(fits).map(|g| g.2);
+                let group = found.unwrap_or_else(|| {
+                    self.groups.push(Group { min: v.offset, end: v.offset.wrapping_add(size), write, block: b, count: 0, local: 0 });
+                    open.push((v.root, memory, self.groups.len() - 1));
+                    self.groups.len() - 1
+                });
+                let g = &mut self.groups[group];
+                g.min = g.min.min(v.offset);
+                g.end = g.end.max(v.offset.wrapping_add(size));
+                g.write |= write;
+                g.count += 1;
+                self.members[b][k] = Some(Member { group, first: found.is_none(), at: v.offset });
+            }
+            work.extend(self.children[b].iter().map(|c| (*c, open.clone())));
+        }
+        for g in self.groups.iter_mut().filter(|g| g.count > 1) {
+            g.local = self.h_base + self.h_used;
+            self.h_used += 1;
+        }
     }
 
     /// Push an integer register.
@@ -2065,8 +2195,26 @@ impl Compiler<'_> {
         o + offset_of!(TlbEntry, add)
     }
 
+    /// Local with a host address, and the offset of an access from there
+    fn place(&mut self, s: i64, i: &Insn, size: i32, write: bool, member: Option<Member>) -> (u32, usize) {
+        let base = if i.op == Op::LdPcRel { 0 } else { i.rs1 };
+        let g = member.map(|m| (&self.groups[m.group], m)).filter(|g| g.0.count > 1);
+        let Some((&Group { min, end, write: any, local, .. }, m)) = g else {
+            self.address(s, i, 0);
+            self.translate(base, size, write, Some(s));
+            self.c.set(T);
+            return (T, 0);
+        };
+        if m.first {
+            self.address(s, i, min - m.at);
+            self.translate(base, (end - min) as i32, any, Some(s));
+            self.c.set(local);
+        }
+        (local, (m.at - min) as usize)
+    }
+
     /// Emit a memory access. Loads leave the value on the stack.
-    fn access(&mut self, n: usize, s: i64, i: &Insn, groups: &[Group], member: Option<usize>) {
+    fn access(&mut self, s: i64, i: &Insn, member: Option<Member>) {
         use w::*;
         let (sz, write) = size(i.op).unwrap();
         let direct = match i.op {
@@ -2082,37 +2230,26 @@ impl Compiler<'_> {
             Op::Sw | Op::Fsw => I64_STORE32,
             _ => I64_STORE,
         };
-        let (addr, offset) = match member {
-            Some(g) => {
-                let g = &groups[g];
-                if g.first == n {
-                    self.address(i.rs1, g.min);
-                    self.translate(i.rs1, g.end - g.min, g.write, Some(s));
-                    self.c.set(g.local);
-                }
-                (g.local, i.imm - g.min)
-            }
-            None => {
-                self.address(i.rs1, i.imm);
-                self.translate(i.rs1, sz, write, Some(s));
-                self.c.set(T);
-                (T, 0)
-            }
-        };
+        let (addr, offset) = self.place(s, i, sz, write, member);
         self.c.get(addr);
         if matches!(i.op, Op::Fsw | Op::Fsd) {
             self.f(i.rs2);
         } else if write {
             self.x(i.rs2);
         }
-        self.c.mem(direct, offset as usize);
+        self.c.mem(direct, offset);
     }
 
-    /// A = register + offset
-    fn address(&mut self, r: u8, imm: i32) {
-        self.x(r);
-        if imm != 0 {
-            self.c.i64(imm as i64).op(&[w::I64_ADD]);
+    /// A = address of an access + offset
+    fn address(&mut self, s: i64, i: &Insn, offset: i64) {
+        if i.op == Op::LdPcRel {
+            self.pc(s * 2 + i.imm as i64 + offset);
+        } else {
+            self.x(i.rs1);
+            let n = i.imm as i64 + offset;
+            if n != 0 {
+                self.c.i64(n).op(&[w::I64_ADD]);
+            }
         }
         self.c.set(A);
     }
@@ -2128,7 +2265,7 @@ impl Compiler<'_> {
         self.c.op(&[END]);
     }
 
-    fn one(&mut self, n: usize, s: i64, i: &Insn, groups: &[Group], member: Option<usize>) {
+    fn one(&mut self, s: i64, i: &Insn, member: Option<Member>) {
         use w::*;
         let here = s * 2;
         let (rd, a, b, imm) = (i.rd, i.rs1, i.rs2, i.imm as i64);
@@ -2242,10 +2379,8 @@ impl Compiler<'_> {
                 self.set_x(rd);
             }
             Op::LdPcRel => {
-                self.pc(here + imm);
-                self.c.set(A);
-                self.translate(0, 8, false, Some(s));
-                self.c.mem(I64_LOAD, 0);
+                let (addr, offset) = self.place(s, i, 8, false, member);
+                self.c.get(addr).mem(I64_LOAD, offset);
                 self.set_x(rd);
             }
             Op::Jal | Op::JalFar | Op::CallFar => {
@@ -2279,19 +2414,19 @@ impl Compiler<'_> {
             }
 
             Op::Lb | Op::Lh | Op::Lw | Op::Ld | Op::Lbu | Op::Lhu | Op::Lwu => {
-                self.access(n, s, i, groups, member);
+                self.access(s, i, member);
                 self.set_x(rd);
             }
             Op::Flw => {
-                self.access(n, s, i, groups, member);
+                self.access(s, i, member);
                 self.c.i64(-1 << 32).op(&[I64_OR]);
                 self.set_f(rd);
             }
             Op::Fld => {
-                self.access(n, s, i, groups, member);
+                self.access(s, i, member);
                 self.set_f(rd);
             }
-            Op::Sb | Op::Sh | Op::Sw | Op::Sd | Op::Fsw | Op::Fsd => self.access(n, s, i, groups, member),
+            Op::Sb | Op::Sh | Op::Sw | Op::Sd | Op::Fsw | Op::Fsd => self.access(s, i, member),
 
             Op::Addi if a == 0 => {
                 self.c.i64(imm);

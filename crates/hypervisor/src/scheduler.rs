@@ -6,6 +6,7 @@
 //! CPUs it uses. Any thread can run any CPU of any VM; there is nothing to
 //! balance.
 
+use crate::cpus::COMPILER;
 use crate::vm::Step;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -175,8 +176,10 @@ impl Shared {
             }
             s.now = s.now.max(time);
             let e = s.entries.get_mut(&id).unwrap();
-            // Others may set it again while it runs.
-            let cpu = (e.ready & !e.running).trailing_zeros() as usize;
+            // Others may set it again while it runs. The compiler is the last
+            // one and goes first, because the others wait for it.
+            let ready = e.ready & !e.running;
+            let cpu = if ready >> COMPILER != 0 { COMPILER } else { ready.trailing_zeros() as usize };
             e.ready &= !(1 << cpu);
             e.running |= 1 << cpu;
             if cpu == 0 {

@@ -9,7 +9,7 @@ use crate::module::Ready;
 use crate::net::{self, Socket};
 use crate::vm::{Cpu, Event, Platform, Step};
 use crate::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use wasmtime::Module;
@@ -55,6 +55,9 @@ impl Lock {
     }
 }
 
+/// Counts as another CPU of the VM for the scheduler, so that the VM pays for it.
+pub const COMPILER: usize = 31;
+
 /// Guest code in the order in which it was linked. All CPUs have to do the
 /// same, so that the numbers of functions agree.
 #[derive(Default)]
@@ -64,6 +67,10 @@ pub struct Code {
     /// With the size of the table that they need
     pub modules: Vec<(Module, u32)>,
     pub bytes: usize,
+    /// Code that still has to be compiled, for the same list
+    waiting: VecDeque<(Vec<u8>, u32)>,
+    /// Goes up when all of it is forgotten.
+    turn: u32,
 }
 
 pub struct State {
@@ -99,8 +106,11 @@ pub struct Cpus {
     pub stacks: AtomicU32,
     pub map: OnceLock<Arc<Map>>,
     pub code: Mutex<Code>,
-    /// Number of `code.modules`
+    /// Number of `code.modules`, and how many there will be
     pub modules: AtomicUsize,
+    pub expected: AtomicUsize,
+    /// Compile guest code at once.
+    pub wait_for_code: AtomicBool,
     lock: Lock,
     /// Who has the lock, + 1
     holder: AtomicUsize,
@@ -125,6 +135,8 @@ impl Cpus {
             map: OnceLock::new(),
             code: Mutex::default(),
             modules: AtomicUsize::new(0),
+            expected: AtomicUsize::new(0),
+            wait_for_code: AtomicBool::new(false),
             lock: Lock::default(),
             holder: AtomicUsize::new(0),
             state: Mutex::new(State {
@@ -193,6 +205,57 @@ impl Cpus {
                 core.start(self, new);
             }
         }
+    }
+
+    /// Compile guest code, later and elsewhere.
+    pub fn compile(self: &Arc<Self>, code: Vec<u8>, size: u32) {
+        let mut c = self.code.lock().unwrap();
+        c.waiting.push_back((code, size));
+        self.expected.fetch_add(1, Ordering::Release);
+        drop(c);
+        if let Some(core) = self.attach.upgrade() {
+            core.start(self, 1 << COMPILER);
+        }
+    }
+    /// Add a module, unless others have to come first.
+    pub fn add_code(&self, module: Module, size: u32) -> bool {
+        let mut c = self.code.lock().unwrap();
+        let next = self.expected.load(Ordering::Acquire) == c.modules.len();
+        if next {
+            self.expected.fetch_add(1, Ordering::Release);
+            self.linkable(&mut c, module, size);
+        }
+        next
+    }
+    fn linkable(&self, c: &mut Code, module: Module, size: u32) {
+        c.bytes += module.image_range().end as usize - module.image_range().start as usize;
+        c.modules.push((module, size));
+        self.modules.store(c.modules.len(), Ordering::Release);
+    }
+    /// What `COMPILER` does: one module. Is there more?
+    pub fn compile_next(&self) -> bool {
+        let mut c = self.code.lock().unwrap();
+        let (Some((code, size)), turn) = (c.waiting.pop_front(), c.turn) else { return false };
+        drop(c);
+        let r = self.platform.compiler.guest(&code);
+        c = self.code.lock().unwrap();
+        if c.turn != turn {
+            return !c.waiting.is_empty();
+        }
+        match r {
+            Ok(module) => self.linkable(&mut c, module, size),
+            // The next ones need this one in its place. The VM goes on without.
+            Err(_) => c.waiting.clear(),
+        }
+        !c.waiting.is_empty()
+    }
+    /// Forget all but what was compiled in advance.
+    pub fn forget_code(&self, c: &mut Code) {
+        c.turn += 1;
+        c.waiting.clear();
+        c.modules = Vec::new();
+        self.modules.store(0, Ordering::Release);
+        self.expected.store(0, Ordering::Release);
     }
 
     /// Do others than this one have something to do?

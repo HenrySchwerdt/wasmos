@@ -18,6 +18,7 @@ extern "C" {
     fn net_send(id: u32, ptr: *const u8, len: usize);
     fn net_close(id: u32, close: u32);
     fn jit(ptr: *const u8, len: usize, table: u32) -> u32;
+    /// The number of this CPU, + 256 if it has to leave, + 512 as in `run`.
     fn lock() -> u32;
     fn unlock();
     fn wake(cpus: u32, stacks: *const u32);
@@ -170,10 +171,11 @@ pub extern "C" fn spawn(ptr: *mut u8, len: usize, rows: u32, cols: u32) -> i32 {
 /// With several CPUs, each has an instance with the same memory and its own
 /// stack. They call it at the same time, holding a lock that `unlock` and
 /// `lock` give back and take.
-/// `cpu` is the number of this one, + 256 if others have something to do.
+/// `cpu` is the number of this one, + 256 if others have something to do, + 512
+/// for each module of compiled code that is not linked yet.
 #[no_mangle]
 pub extern "C" fn run(ms: f64, turns: u32, cpu: u32) -> f64 {
-    match unsafe { Kernel::run_on(kernel(), cpu as usize & 255, cpu >> 8 != 0, (ms * 1e6) as u64, turns) } {
+    match unsafe { Kernel::run_on(kernel(), cpu as usize & 255, cpu >> 8 & 1 != 0, cpu >> 9, (ms * 1e6) as u64, turns) } {
         Status::Running => -1.0,
         Status::Empty => -2.0,
         Status::Idle(None) => -3.0,
@@ -373,9 +375,16 @@ pub extern "C" fn device_event(device: u32, kind: u32, code: u32, value: i32) {
 /// Compile hot code from now on. `table` is the current size of the function
 /// table. Also call this after a snapshot was restored; `threshold` 0 turns
 /// the compiler off.
+/// The host function `jit` returns 1 when it has linked a module. With 2 it does
+/// that later: until then `run` and `lock` learn how many are missing.
 #[no_mangle]
 pub extern "C" fn jit_enable(threshold: u32, tail_calls: u32, fma: u32, table: u32, ready: u32, base: u32) -> u32 {
-    let install: wasmos_core::jit::Install = |code, table| unsafe { jit(code.as_ptr(), code.len(), table) != 0 };
+    use wasmos_core::jit::{Install, Installed};
+    let install: Install = |code, table| match unsafe { jit(code.as_ptr(), code.len(), table) } {
+        0 => Installed::Failed,
+        1 => Installed::Now,
+        _ => Installed::Later,
+    };
     wasmos_core::jit::jit().enable((threshold > 0).then_some(install), tail_calls != 0, fma != 0, threshold as u16, table, ready, base) as u32
 }
 /// Before a snapshot: `jit_enable` with the same `ready` and `base` then
