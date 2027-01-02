@@ -91,6 +91,20 @@ cache keeps the machine code (60 MB) for later.
 `Hypervisor::import` continues it, also on another machine that has the same
 version, image and template (`export_template`).
 
+`scripts/compare.sh` runs the same tasks natively in Docker and here. On 4 cores
+of a cloud server, with the second of two runs in the same VM:
+
+| | Docker | wasmos |
+| --- | --- | --- |
+| start and `echo` | 270 to 290 ms | 5 to 7 ms |
+| `grep`, `find`, `tar`, `dpkg -l` | 5 to 15 ms | 3 to 7 times longer |
+| start 50 programs | 180 to 200 ms | 2 times longer |
+| `perl` and `awk` over 9000 lines | 10 to 30 ms | 5 to 16 times longer |
+
+Perl and awk take up to 48 times longer when they run for the first time in a
+VM. Programs as large as `rustc` need code compiled in advance: a small program
+takes 5.5 s with it and 12.2 s without, natively 0.3 s on several cores.
+
 By default, guests can connect to everything that the host reaches, internal
 networks included. Before you run programs of strangers, pass a `connect`
 function that checks addresses. `--cache` directories contain machine code:
@@ -125,9 +139,9 @@ the token can open TCP connections through the Worker.
 
 ## Limits
 
-- CPU-bound code runs about as fast as in QEMU's user mode: 3 to 5 times slower
-  than native x86 in `tests/bench` and gzip, 10 to 30 times slower in perl and
-  bash, and more where native programs use special CPU instructions (sha256).
+- CPU-bound code is 3 to 5 times slower than native x86 in `tests/bench` and
+  gzip, 8 to 20 times slower in perl, bash and rustc, and more where native
+  programs use special CPU instructions (sha256).
 - No JIT on Cloudflare Workers, which cannot compile WebAssembly at run time.
   Only code compiled in advance is fast there; the interpreter is 2 to 6 times
   slower. `jit: 0` turns the JIT off elsewhere.
