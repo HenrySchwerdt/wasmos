@@ -6,8 +6,9 @@ use crate::frames::{pool, PAGE};
 use crate::fs::{dir_path, Inode, InodeRef, Kind};
 use crate::kernel::*;
 use crate::lock;
-use crate::mm::{Vma, TASK_SIZE};
+use crate::mm::{Vma, PROT_WRITE, TASK_SIZE};
 use crate::net::{pair, Addr, Sock, SockState, AF_INET, AF_UNIX, SOCK_STREAM};
+use crate::prelink;
 use crate::procfs::ProcNode;
 use crate::signal::Action;
 use std::cell::{Cell, RefCell};
@@ -2363,6 +2364,10 @@ impl Kernel {
             let hint = page_up(addr);
             if addr != 0 && hint + len < TASK_SIZE && mm.is_free(hint, hint + len) { hint } else { mm.find_free(len).ok_or(ENOMEM)? }
         };
+        let file = file.map(|(f, off)| match fixed && !shared && prot & PROT_WRITE != 0 {
+            true => (prelink::data(mm, &f, at, off).unwrap_or(f), off),
+            false => (f, off),
+        });
         mm.map(at, len, Vma { end: 0, prot, shared, file, name: "" });
         Ok(at as i64)
     }

@@ -271,6 +271,23 @@ impl Inode {
     pub fn file(perm: u32) -> InodeRef {
         Inode::new(S_IFREG | perm & 0o7777, 0, Kind::File(RefCell::new(Pages(Vec::new()))))
     }
+    /// A file without a name that has the same contents from `start` to `end`,
+    /// and nothing before.
+    pub fn part(&self, start: u64, end: u64) -> InodeRef {
+        let (from, to) = ((start / PAGE as u64) as usize, end.div_ceil(PAGE as u64) as usize);
+        let mut pages = vec![PageRef(0); from];
+        if let Some(p) = self.pages() {
+            pages.extend(p.borrow().0.iter().take(to).skip(from));
+        }
+        for r in pages.iter_mut().filter(|r| r.0 != 0 && r.0 & IMG == 0) {
+            r.0 = pool().alloc_copy(r.0);
+        }
+        let n = Inode::new(self.mode.get(), 0, Kind::File(RefCell::new(Pages(pages))));
+        let mut n = Rc::into_inner(n).unwrap();
+        n.ino = self.ino;
+        n.size.set(self.size.get());
+        Rc::new(n)
+    }
     pub fn dir(perm: u32) -> InodeRef {
         let d = Inode::new(S_IFDIR | perm & 0o7777, 0, Kind::Dir(RefCell::new(BTreeMap::new())));
         d.nlink.set(2);

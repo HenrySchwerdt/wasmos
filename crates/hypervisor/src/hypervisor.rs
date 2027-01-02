@@ -48,6 +48,7 @@ pub struct Options {
     /// there can run code in this process.
     pub cache: Option<PathBuf>,
 }
+const SETUP: &str = "for i in 1 2; do ls -l / | sort | grep usr | sed s/a/b/ | head -1 | cat; awk 1 /etc/hostname; perl -e 1; find /etc -maxdepth 1 -name x; done >/dev/null 2>&1; true";
 impl Options {
     pub fn new(wasm: Vec<u8>, image: Load) -> Self {
         Self {
@@ -57,8 +58,9 @@ impl Options {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             memory: 4096 * MB,
             idle: Duration::from_secs(2),
-            // Caches of common programs in the template make copies start faster.
-            setup: "ls -l / | sort | grep usr | sed s/a/b/ | head -1 >/dev/null".into(),
+            // What common programs need is then shared by all VMs. They have to
+            // start twice until the kernel keeps their adjusted data.
+            setup: SETUP.into(),
             // Compiling takes longer than in a browser, so less of it pays off.
             jit: 6000,
             code: None,

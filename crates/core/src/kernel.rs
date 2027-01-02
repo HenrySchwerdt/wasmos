@@ -620,6 +620,7 @@ impl Kernel {
     /// Free everything that can be made or loaded again. Before a snapshot,
     /// what came from the template stays.
     pub fn reclaim(&mut self, snapshot: bool) {
+        crate::prelink::evict(snapshot);
         if snapshot {
             image().evict_unpinned();
         } else {

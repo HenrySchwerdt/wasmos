@@ -64,6 +64,19 @@ test('a snapshot carries running programs', async () => {
   );
   assert.deepEqual(answers, ['42a\n', '42b\n']);
 });
+test('programs with adjusted data behave the same', async () => {
+  const vm = await createVM();
+  const all = 'for p in cat perl sed; do $p --version | head -2; done; perl -MPOSIX -MSocket -e "print POSIX::floor(2.5), inet_ntoa(INADDR_LOOPBACK)"; ldd /usr/bin/ls | wc -l';
+  const first = await vm.exec(all);
+  assert.match(first.stdout, /2127\.0\.0\.1/);
+  for (let i = 0; i < 3; i++) assert.deepEqual(await vm.exec(all), first);
+  // The file changes in place, and keeps its size.
+  const other = `cd /tmp; cp /usr/bin/sed a; ./a --version >/dev/null; ./a --version >/dev/null; ./a --version | head -1
+    cmp a /usr/bin/sed; perl -e 'open F, "+<", "a"; local $/; $_ = <F>; s/GNU sed/gnu SED/g; seek F, 0, 0; print F $_; close F'; ./a --version | head -1
+    cp /usr/bin/grep a; echo abc | ./a -o b; echo abc | ./a -o b; echo abc | ./a -o b`;
+  const r = await vm.exec(other);
+  assert.match(r.stdout, /GNU sed.*\n.*gnu SED.*\nb\nb\nb\n$/, r.stdout + r.stderr);
+});
 test('file locks', async () => {
   const count = 'for i in 1 2 3; do (for j in $(seq 15); do (flock 9; n=$(cat c); echo $((n + 1)) > c) 9> l; done) & done; wait; cat c';
   assert.equal((await run(`cd /tmp; echo 0 > c; ${count}`)).stdout, '45\n');

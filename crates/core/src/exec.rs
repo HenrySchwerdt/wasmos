@@ -4,6 +4,7 @@ use crate::abi::*;
 use crate::fs::InodeRef;
 use crate::interp::Cpu;
 use crate::kernel::{host, Kernel, MmRef, Res, State, Stop, Task};
+use crate::prelink;
 use crate::mm::{Mm, Vma, PROT_EXEC, PROT_READ, PROT_WRITE};
 
 const STACK_TOP: u64 = 0x3f_ff00_0000;
@@ -66,7 +67,10 @@ fn map_elf(mm: &mut Mm, ino: &InodeRef, pie: u64) -> Res<Elf> {
                     return Err(ENOEXEC.into());
                 }
                 if filesz > 0 {
-                    mm.map(start, file_end - start, Vma { end: 0, prot, shared: false, file: Some((ino.clone(), off & !4095)), name: "" });
+                    let off = off & !4095;
+                    let ready = if prot & PROT_WRITE != 0 { prelink::data(mm, ino, start, off) } else { None };
+                    let file = Some((ready.unwrap_or_else(|| ino.clone()), off));
+                    mm.map(start, file_end - start, Vma { end: 0, prot, shared: false, file, name: "" });
                 }
                 let bss = if filesz > 0 { file_end } else { start };
                 if mem_end > bss {

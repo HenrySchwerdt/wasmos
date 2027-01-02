@@ -267,6 +267,7 @@ pub extern "C" fn trim(template: u32) {
                 image().evict_untouched();
             }
             image().pin();
+            wasmos_core::prelink::pin();
             if template == 2 {
                 k.reclaim(true);
             }

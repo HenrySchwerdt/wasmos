@@ -16,6 +16,7 @@ pub mod kernel;
 pub mod lock;
 pub mod mm;
 pub mod net;
+pub mod prelink;
 pub mod procfs;
 pub mod signal;
 pub mod smp;

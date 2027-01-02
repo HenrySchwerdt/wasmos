@@ -341,8 +341,10 @@ export class Hypervisor {
     Object.assign(hv, { memory, idle, vms: new Map(), templates: new Map(), waiters: [] });
     hv.threads = ports.map((p) => new Thread(p, (e) => hv.event(e)));
     await Promise.all(hv.threads.map((t) => t.call('init', data)));
-    // Caches of common programs in the template make copies start faster.
-    await hv.template('ubuntu', setup ?? 'ls -l / | sort | grep usr | sed s/a/b/ | head -1 >/dev/null');
+    // What common programs need is then ready in all copies. They have to start
+    // twice until the kernel keeps their adjusted data.
+    const common = 'ls -l / | sort | grep usr | sed s/a/b/ | head -1 | cat; awk 1 /etc/hostname; perl -e 1; find /etc -maxdepth 1 -name x';
+    await hv.template('ubuntu', setup ?? `for i in 1 2; do ${common}; done >/dev/null 2>&1; true`);
     hv.ticker = setInterval(() => void hv.tick().catch(() => {}), TICK);
     hv.ticker.unref?.();
     return hv;
