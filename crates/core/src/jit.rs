@@ -99,6 +99,8 @@ pub struct Jit {
     /// first has table index `ready_base`.
     ready: Vec<(u64, u16)>,
     ready_base: u32,
+    /// What the host calls this list, 0 if there is none
+    ready_id: u32,
     /// Changes with `ready`; pages remember which they have seen.
     epoch: u32,
 }
@@ -126,6 +128,7 @@ static mut JIT: Jit = Jit {
     recorded: BTreeMap::new(),
     ready: Vec::new(),
     ready_base: 0,
+    ready_id: 0,
     epoch: 0,
 };
 
@@ -204,9 +207,51 @@ impl Jit {
         self.install.is_some()
     }
 
-    /// Start with an empty function table that begins at `table`. Also forgets
-    /// all compiled code, so it makes a restored snapshot usable.
-    pub fn enable(&mut self, install: Option<Install>, tail: bool, fma: bool, threshold: u16, table: u32) {
+    /// Forget all code that was compiled here, before a snapshot. What was
+    /// compiled in advance is the same everywhere, so it stays.
+    pub fn suspend(&mut self) {
+        let ready = self.ready_base..self.ready_base + self.ready.len() as u32;
+        self.pages.retain(|_, p| {
+            // SAFETY: `PageJit::drop` removes pages that are gone.
+            let p = unsafe { &mut **p };
+            let slots = &mut p.slots;
+            p.jit.entries.retain(|slot, (insn, f)| {
+                let keep = ready.contains(f);
+                if !keep && *f != NO_FUNC {
+                    slots[*slot as usize].put(*insn);
+                }
+                keep
+            });
+            if p.jit.entries.is_empty() {
+                p.jit.id = 0;
+            }
+            p.jit.id != 0
+        });
+        self.queue.clear();
+        self.pending.clear();
+        self.late.clear();
+        self.free.clear();
+        self.install = None;
+    }
+
+    /// Start with a function table that is free from `table` on. After
+    /// `suspend`, the list `ready` may still be there, for regions from `base`
+    /// on; that returns true. Otherwise this forgets all compiled code, so it
+    /// makes any snapshot usable.
+    pub fn enable(&mut self, install: Option<Install>, tail: bool, fma: bool, threshold: u16, table: u32, ready: u32, base: u32) -> bool {
+        let same = ready != 0 && (ready, base) == (self.ready_id, self.ready_base) && self.install.is_none();
+        if !same {
+            self.reset();
+        }
+        self.next_index = table;
+        self.install = install;
+        self.tail = tail;
+        self.fma = fma;
+        self.threshold = threshold.max(1);
+        same
+    }
+
+    fn reset(&mut self) {
         for (_, p) in std::mem::take(&mut self.pages) {
             // SAFETY: `PageJit::drop` removes pages that are gone.
             let p = unsafe { &mut *p };
@@ -224,12 +269,8 @@ impl Jit {
         // Zeros do not end up in snapshots.
         self.ready.fill((0, 0));
         self.ready = Vec::new();
+        self.ready_id = 0;
         self.epoch += 1;
-        self.next_index = table;
-        self.install = install;
-        self.tail = tail;
-        self.fma = fma;
-        self.threshold = threshold.max(1);
     }
 
     fn release(&mut self, index: u32) {
@@ -247,14 +288,14 @@ impl Jit {
     /// Use regions that `export` listed and that the host has put into the
     /// function table from `base` on. Call it after `enable`. False if they
     /// were made by another version.
-    pub fn ready(&mut self, list: &[u8], base: u32) -> bool {
+    pub fn ready(&mut self, list: &[u8], base: u32, id: u32) -> bool {
         let Some((head, list)) = list.split_at_checked(8) else { return false };
         if head != abi().to_le_bytes() || list.len() % 10 != 0 {
             return false;
         }
         let (hash, slot) = (|d: &[u8]| u64::from_le_bytes(d[..8].try_into().unwrap()), |d: &[u8]| u16::from_le_bytes([d[8], d[9]]));
         self.ready = list.chunks_exact(10).map(|d| (hash(d), slot(d))).collect();
-        self.ready_base = base;
+        (self.ready_base, self.ready_id) = (base, id);
         self.epoch += 1;
         self.ready.is_sorted()
     }

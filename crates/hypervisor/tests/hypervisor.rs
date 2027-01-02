@@ -553,3 +553,33 @@ async fn a_vm_is_copied_while_its_memory_grows() {
     }
     hv.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vms_share_the_image() {
+    let _l = alone().await;
+    let hv = start(2, 60000).await;
+    let vm = new(&hv);
+    // Reads much, and keeps a part of it mapped while the VM sleeps.
+    let read = "find /usr/lib /usr/share -type f -links 1 -size +20k | sort | xargs cat | sha256sum";
+    let sum = exec(vm.clone(), read).await;
+    let held = "exec 3< <(perl -e '$| = 1; require POSIX; print 1; sleep 1000'); head -c1 <&3; sleep 1000";
+    let p = vm.spawn(["/bin/bash", "-c", held], Spawn::default()).await.unwrap();
+    let before = vm.info().host_memory;
+    assert!(before < 12 * MB, "{before}");
+    let mut vms = vec![vm.clone()];
+    for i in 0..3 {
+        vm.sleep().await.unwrap();
+        // Its copies of perl are its own.
+        assert!(vm.info().host_memory < (1 + 4 * i) * MB, "{}", vm.info().host_memory);
+        assert_eq!(exec(vm.clone(), format!("cp /usr/bin/perl p{i}; echo x >> p{i}; cmp p{i} /usr/bin/perl; perl -e 'print {i}'")).await.1, format!("{i}"));
+        vms.push(vm.clone_as(&format!("c{i}")).await.unwrap());
+    }
+    // Less memory than the files have, so pages come and go.
+    vm.set_limits(Limits { memory: 40 * MB, ..Limits::default() }).await.unwrap();
+    assert!(all(vms.iter().map(|v| exec(v.clone(), read))).await.iter().all(|r| *r == sum));
+    let moved = vm.export().await.unwrap();
+    let other = hv.import("moved", moved).await.unwrap();
+    assert_eq!(exec(other.clone(), read).await, sum);
+    assert!(other.attach(p.pid).await.is_ok());
+    hv.close().await;
+}

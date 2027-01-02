@@ -8,7 +8,7 @@ use crate::memory::Map;
 use crate::net::{self, Socket};
 use crate::vm::{Cpu, Event, Platform, Step};
 use crate::{Error, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use wasmtime::Module;
@@ -70,6 +70,9 @@ pub struct State {
     pub pids: BTreeSet<i32>,
     /// Image chunks that the guest waits for.
     pub chunks: Vec<u32>,
+    /// Where the memory shows a part of the image: first pages of both. Some
+    /// of these pages may have got another use.
+    pub shown: BTreeMap<u32, u32>,
     pub sockets: HashMap<u32, Socket>,
     /// One bit for each CPU that has something to do
     active: u32,
@@ -125,6 +128,7 @@ impl Cpus {
                 sink,
                 pids: BTreeSet::new(),
                 chunks: Vec::new(),
+                shown: BTreeMap::new(),
                 sockets: HashMap::new(),
                 active: 1,
                 inside: 0,

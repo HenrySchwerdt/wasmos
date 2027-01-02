@@ -1,5 +1,6 @@
 //! WebAssembly interface. The JavaScript side is host/vm.mjs.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use wasmos_core::fs::image;
 use wasmos_core::kernel::{Kernel, Status};
@@ -21,6 +22,39 @@ extern "C" {
     fn unlock();
     fn wake(cpus: u32, stacks: *const u32);
 }
+
+/// Clears large blocks when they are freed: a page of zeros needs no space in a
+/// snapshot.
+struct Alloc;
+const LARGE: usize = 4096;
+// SAFETY: all of it is up to `System`.
+unsafe impl GlobalAlloc for Alloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        System.alloc(l)
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        System.alloc_zeroed(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if l.size() >= LARGE {
+            p.write_bytes(0, l.size());
+        }
+        System.dealloc(p, l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        if l.size() < LARGE {
+            return System.realloc(p, l, size);
+        }
+        let new = System.alloc(Layout::from_size_align_unchecked(size, l.align()));
+        if !new.is_null() {
+            new.copy_from_nonoverlapping(p, l.size().min(size));
+            self.dealloc(p, l);
+        }
+        new
+    }
+}
+#[global_allocator]
+static ALLOC: Alloc = Alloc;
 
 struct Js;
 impl Host for Js {
@@ -194,6 +228,27 @@ pub extern "C" fn chunk_ready(id: u32, ptr: *mut u8, len: usize) {
     let d = take(ptr, len);
     image().supply(id, &d)
 }
+/// Where the host may put a chunk itself, so that several VMs share it: an
+/// address, or 0 if it has to use `chunk_ready`. Then call `chunk_placed`.
+#[no_mangle]
+pub extern "C" fn chunk_place(id: u32) -> u32 {
+    use wasmos_core::frames::pool;
+    image().place(id).map_or(0, |f| {
+        unsafe { PLACE = f };
+        pool().ptr(f) as u32
+    })
+}
+static mut PLACE: u32 = 0;
+#[no_mangle]
+pub extern "C" fn chunk_placed(id: u32, ok: u32) {
+    image().placed(id, unsafe { PLACE }, ok != 0)
+}
+/// Which of the 64 pages of the image from `page` on are still at `at`, where
+/// `chunk_place` had them, and in use: a bit for each.
+#[no_mangle]
+pub extern "C" fn chunk_same(page: u32, at: *const u8) -> u64 {
+    image().same(page, at)
+}
 #[no_mangle]
 pub extern "C" fn net_connected(id: u32, ok: u32) {
     with(|k| k.net_connected(id, ok != 0))
@@ -293,17 +348,23 @@ pub extern "C" fn trim(template: u32) {
 /// table. Also call this after a snapshot was restored; `threshold` 0 turns
 /// the compiler off.
 #[no_mangle]
-pub extern "C" fn jit_enable(threshold: u32, tail_calls: u32, fma: u32, table: u32) {
+pub extern "C" fn jit_enable(threshold: u32, tail_calls: u32, fma: u32, table: u32, ready: u32, base: u32) -> u32 {
     let install: wasmos_core::jit::Install = |code, table| unsafe { jit(code.as_ptr(), code.len(), table) != 0 };
-    wasmos_core::jit::jit().enable((threshold > 0).then_some(install), tail_calls != 0, fma != 0, threshold as u16, table)
+    wasmos_core::jit::jit().enable((threshold > 0).then_some(install), tail_calls != 0, fma != 0, threshold as u16, table, ready, base) as u32
+}
+/// Before a snapshot: `jit_enable` with the same `ready` and `base` then
+/// returns 1, and `jit_ready` is not needed again.
+#[no_mangle]
+pub extern "C" fn jit_suspend() {
+    wasmos_core::jit::jit().suspend()
 }
 /// Use code that was compiled in advance: the contents of the section "regions"
 /// of its module, whose functions are in the table from `base` on. Call it
 /// after `jit_enable`. Returns 0 if it does not fit.
 #[no_mangle]
-pub extern "C" fn jit_ready(ptr: *mut u8, len: usize, base: u32) -> u32 {
+pub extern "C" fn jit_ready(ptr: *mut u8, len: usize, base: u32, id: u32) -> u32 {
     let d = take(ptr, len);
-    wasmos_core::jit::jit().ready(&d, base) as u32
+    wasmos_core::jit::jit().ready(&d, base, id) as u32
 }
 /// Record what is compiled from now on.
 #[no_mangle]

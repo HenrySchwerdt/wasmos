@@ -2,13 +2,13 @@
 
 use crate::hypervisor::Limits;
 use crate::module::Compiler;
-use crate::snapshot::{Pages, Snapshot, Template, PAGE};
+use crate::snapshot::{Pages, Shown, Snapshot, Template, PAGE};
 use crate::{Error, Result};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TEMPLATE: &[u8; 8] = b"wasmosT1";
-const VM: &[u8; 8] = b"wasmosV1";
+const VM: &[u8; 8] = b"wasmosV2";
 
 /// Milliseconds that other machines agree on
 fn wall() -> f64 {
@@ -108,7 +108,7 @@ pub fn read_template(compiler: &Compiler, engine: u64, data: &[u8]) -> Result<Te
     let pages = r.pages()?;
     r.end()?;
     let mut all = vec![0; size];
-    pages.put(&mut all)?;
+    pages.put(&mut all, None)?;
     Template::new(compiler, &all, clock, pids)
 }
 
@@ -133,6 +133,7 @@ pub fn write_vm(vm: &Saved, engine: u64, now: f64) -> Vec<u8> {
     put_list(&mut d, &to_u32(&s.pids));
     put_list(&mut d, &s.sockets);
     d.extend((s.size as u64).to_le_bytes());
+    put_list(&mut d, &s.shown.iter().flat_map(|s| [s.at, s.image, s.count]).collect::<Vec<_>>());
     put_pages(&mut d, &s.pages);
     d
 }
@@ -152,11 +153,15 @@ pub fn read_vm(data: &[u8], engine: u64, now: f64, find: impl FnOnce(u64) -> Opt
     let timer = Some(r.f64()?).filter(|t| *t >= 0.0).map(|t| Duration::try_from_secs_f64((t - away).max(0.0) / 1e3)).transpose().map_err(|_| damaged())?;
     let (cpus, weight, memory) = (r.f64()?, r.f64()?, r.u64()? as usize);
     let (pids, sockets, size) = (to_pids(r.list()?), r.list()?, r.size()?);
+    let shown: Vec<_> = r.list()?.chunks(3).map(|s| (s.len() == 3).then(|| Shown { at: s[0], image: s[1], count: s[2] })).collect::<Option<_>>().ok_or_else(damaged)?;
+    if shown.iter().any(|s| s.at as u64 + s.count as u64 > (size / PAGE) as u64) {
+        return Err(damaged());
+    }
     let pages = r.pages()?;
     r.end()?;
     if pages.parts().0.iter().any(|n| *n as usize >= size / PAGE) {
         return Err(damaged());
     }
-    let snapshot = Snapshot { template, size, pages, offset: clock + away - now, pids, sockets };
+    let snapshot = Snapshot { template, size, shown, pages, offset: clock + away - now, pids, sockets };
     Ok(Saved { snapshot, timer, limits: Limits { memory, cpus, weight } })
 }

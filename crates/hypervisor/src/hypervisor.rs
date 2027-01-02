@@ -733,9 +733,12 @@ impl Hypervisor {
     pub async fn new(options: Options) -> Result<Self> {
         let Options { wasm, image, connect, threads, memory, idle, setup, jit, code, cache } = options;
         let dir = cache.clone();
-        let compiler = blocking(move || Compiler::new(wasm, code.as_deref(), dir.as_deref())).await?;
-        let compiler = Arc::new(compiler);
-        let platform = Platform { compiler, image: Arc::new(Image::new(image)), connect, jit, runtime: tokio::runtime::Handle::current() };
+        let (compiler, image) = blocking(move || {
+            let image = Image::new(image, dir.as_deref()).map_err(|e| Error::Image(e.to_string()))?;
+            Ok((Arc::new(Compiler::new(wasm, code.as_deref(), dir.as_deref())?), Arc::new(image)))
+        })
+        .await?;
+        let platform = Platform { compiler, image, connect, jit, runtime: tokio::runtime::Handle::current() };
         let scheduler = Arc::new(Scheduler::new(threads).map_err(|e| Error::Vm(e.to_string()))?);
         let inner = Arc::new(Inner {
             platform,
@@ -766,8 +769,9 @@ impl Hypervisor {
         let (platform, text) = (hv.platform.clone(), setup.to_string());
         let file = match &hv.cache {
             Some(dir) => {
-                let index = platform.image.get("index").map_err(|e| Error::Image(format!("index: {e}")))?;
-                let hash = platform.compiler.hash(&[&index, text.as_bytes()]);
+                let index = platform.image.index();
+                let ready = platform.compiler.ready().map_or(0, |r| r.id);
+                let hash = platform.compiler.hash(&[index, text.as_bytes(), &ready.to_le_bytes()]);
                 Some(dir.join(format!("{hash:016x}")))
             }
             None => None,
@@ -931,8 +935,8 @@ impl Inner {
 
     /// Stands for everything that the memory of a VM refers to.
     fn engine(&self) -> Result<u64> {
-        let index = self.platform.image.get("index").map_err(|e| Error::Image(format!("index: {e}")))?;
-        Ok(self.platform.compiler.hash(&[&index]))
+        let index = self.platform.image.index();
+        Ok(self.platform.compiler.hash(&[index]))
     }
     fn free(&self, name: &str) -> Result<()> {
         let ok = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);

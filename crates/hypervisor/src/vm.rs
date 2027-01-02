@@ -7,7 +7,7 @@ use crate::image::Image;
 use crate::memory;
 use crate::module::Compiler;
 use crate::net::{self, Connect, Socket};
-use crate::snapshot::{Pages, Snapshot, Template};
+use crate::snapshot::{Pages, Shown, Snapshot, Template, PAGE};
 use crate::{Error, Result, Spawn, Stats};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -93,6 +93,9 @@ struct Functions {
     resize: TypedFunc<(i32, u32, u32), ()>,
     kill: TypedFunc<(i32, u32), ()>,
     chunk_ready: TypedFunc<(u32, u32, u32), ()>,
+    chunk_place: TypedFunc<u32, u32>,
+    chunk_placed: TypedFunc<(u32, u32), ()>,
+    chunk_same: TypedFunc<(u32, u32), u64>,
     net_connected: TypedFunc<(u32, u32), ()>,
     net_data: TypedFunc<(u32, u32, u32), u32>,
     net_eof: TypedFunc<u32, ()>,
@@ -102,8 +105,9 @@ struct Functions {
     set_memory: TypedFunc<u32, ()>,
     stat: TypedFunc<u32, f64>,
     trim: TypedFunc<u32, ()>,
-    jit_enable: TypedFunc<(u32, u32, u32, u32), ()>,
-    jit_ready: TypedFunc<(u32, u32, u32), u32>,
+    jit_enable: TypedFunc<(u32, u32, u32, u32, u32, u32), u32>,
+    jit_ready: TypedFunc<(u32, u32, u32, u32), u32>,
+    jit_suspend: TypedFunc<(), ()>,
     cpus: TypedFunc<u32, ()>,
 }
 
@@ -270,6 +274,9 @@ impl Cpu {
             resize: func(&x, s, "resize")?,
             kill: func(&x, s, "kill")?,
             chunk_ready: func(&x, s, "chunk_ready")?,
+            chunk_place: func(&x, s, "chunk_place")?,
+            chunk_placed: func(&x, s, "chunk_placed")?,
+            chunk_same: func(&x, s, "chunk_same")?,
             net_connected: func(&x, s, "net_connected")?,
             net_data: func(&x, s, "net_data")?,
             net_eof: func(&x, s, "net_eof")?,
@@ -281,6 +288,7 @@ impl Cpu {
             trim: func(&x, s, "trim")?,
             jit_enable: func(&x, s, "jit_enable")?,
             jit_ready: func(&x, s, "jit_ready")?,
+            jit_suspend: func(&x, s, "jit_suspend")?,
             cpus: func(&x, s, "cpus")?,
         };
         let export = |s: &mut Store<Env>, name: &str| x.get_export(s, name).ok_or_else(|| wasmtime::Error::msg(format!("no export {name}")));
@@ -337,11 +345,36 @@ impl Cpu {
         let vm = self.store.data().vm.clone();
         let chunks = std::mem::take(&mut vm.state().chunks);
         for id in &chunks {
-            let d = vm.platform.image.get(&id.to_string()).map_err(|e| Error::Image(format!("chunk {id}: {e}")))?;
+            if self.share_chunk(&vm, *id)? {
+                continue;
+            }
+            let d = vm.platform.image.chunk(*id).map_err(|e| Error::Image(format!("chunk {id}: {e}")))?;
             let (p, n) = self.pass(&d)?;
             self.f.chunk_ready.call(&mut self.store, (*id, p, n))?;
         }
         Ok(!chunks.is_empty())
+    }
+
+    /// Map a chunk that all VMs share. False if this one needs a copy.
+    fn share_chunk(&mut self, vm: &Cpus, id: u32) -> Result<bool> {
+        let image = &vm.platform.image;
+        let Some(file) = image.shared(id) else { return Ok(false) };
+        let at = self.f.chunk_place.call(&mut self.store, id)?;
+        if at == 0 {
+            return Ok(false);
+        }
+        let len = image.chunk * PAGE;
+        let map = vm.map.get().expect("the first CPU is complete");
+        let ok = map.show(at as usize, file, id as u64 * len as u64, len)?;
+        self.f.chunk_placed.call(&mut self.store, (id, ok as u32))?;
+        if ok {
+            let (at, n) = (at / PAGE as u32, image.chunk as u32);
+            let shown = &mut vm.state().shown;
+            // It was used before.
+            shown.retain(|a, _| !(at..at + n).contains(a));
+            shown.insert(at, id * n);
+        }
+        Ok(ok)
     }
 
     /// Run one slice after others may have had the lock.
@@ -377,9 +410,9 @@ impl Vm {
     /// Boot an empty Ubuntu.
     pub fn boot(platform: Platform, memory: u32, cpus: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
         let module = platform.compiler.base()?;
-        let index = platform.image.get("index").map_err(|e| Error::Image(format!("index: {e}")))?;
         let mut vm = Self::new(platform, &module, 1000.0 - now_ms(), memory, cpus, sink, attach)?;
-        let (p, n) = vm.pass(&index)?;
+        let image = vm.shared.platform.image.clone();
+        let (p, n) = vm.pass(image.index())?;
         if vm.cpu.f.boot.call(&mut vm.cpu.store, (p, n, memory))? != 0 {
             return Err(Error::Image("invalid index".into()));
         }
@@ -395,7 +428,8 @@ impl Vm {
         if missing > 0 {
             vm.cpu.memory.grow(&mut vm.cpu.store, missing)?;
         }
-        snapshot.pages.put(vm.cpu.memory.data_mut(&mut vm.cpu.store))?;
+        vm.show(&snapshot.shown)?;
+        snapshot.pages.put(vm.cpu.memory.data_mut(&mut vm.cpu.store), Some(&snapshot.template))?;
         vm.shared.state().pids = snapshot.pids.iter().copied().collect();
         // The snapshot refers to compiled code of its own instance.
         vm.start_jit()?;
@@ -420,19 +454,26 @@ impl Vm {
     fn start_jit(&mut self) -> Result<()> {
         let (threshold, c) = (self.shared.platform.jit, self.shared.platform.compiler.clone());
         let table = self.cpu.store.data().exports.as_ref().expect("instance is complete").table;
-        let base = table.size(&self.cpu.store) as u32;
-        {
+        let size = table.size(&self.cpu.store) as u32;
+        // What was compiled in advance stays linked for a VM that goes on.
+        let (base, first) = {
             let mut code = self.shared.code.lock().unwrap();
-            (code.base, code.modules) = (base, Vec::new());
-        }
+            let first = code.base == 0;
+            if first {
+                code.base = size;
+            }
+            code.modules = Vec::new();
+            (code.base, first)
+        };
         self.shared.modules.store(0, Ordering::Release);
         self.cpu.store.data_mut().linked = 0;
-        let size = self.cpu.link_ready(base)?;
+        let size = if first { self.cpu.link_ready(base)? } else { size };
         let (tail, fma) = (1, c.fma as u32);
-        self.cpu.f.jit_enable.call(&mut self.cpu.store, (threshold, tail, fma, size))?;
-        if let Some(r) = c.ready() {
+        let id = c.ready().map_or(0, |r| r.id);
+        let same = self.cpu.f.jit_enable.call(&mut self.cpu.store, (threshold, tail, fma, size, id, base))? != 0;
+        if let Some(r) = c.ready().filter(|_| !same) {
             let (p, n) = self.pass(&r.list)?;
-            if self.cpu.f.jit_ready.call(&mut self.cpu.store, (p, n, base))? == 0 {
+            if self.cpu.f.jit_ready.call(&mut self.cpu.store, (p, n, base, id))? == 0 {
                 return Err(Error::Invalid("the code was made by another version".into()));
             }
         }
@@ -587,7 +628,7 @@ impl Vm {
         // A chunk in flight would never arrive in the copy.
         self.cpu.load_chunks()?;
         // Puts back the code that compiled code had replaced.
-        self.cpu.f.jit_enable.call(&mut self.cpu.store, (0, 0, 0, 0))?;
+        self.cpu.f.jit_suspend.call(&mut self.cpu.store, ())?;
         Ok(self.cpu.f.trim.call(&mut self.cpu.store, trim)?)
     }
 
@@ -595,11 +636,13 @@ impl Vm {
     /// programs are part of it; connections are not and look closed later.
     pub fn snapshot(&mut self, template: &Arc<Template>) -> Result<Snapshot> {
         self.settle(0)?;
+        let (shown, same) = self.shown()?;
         let state = self.shared.state();
         let snapshot = Snapshot {
             template: template.clone(),
             size: self.cpu.memory.data_size(&self.cpu.store),
-            pages: Pages::take(self.cpu.memory.data(&self.cpu.store), template),
+            pages: Pages::take(self.cpu.memory.data(&self.cpu.store), template, &shown, &same),
+            shown,
             offset: self.shared.offset,
             pids: state.pids.iter().copied().collect(),
             sockets: state.sockets.keys().copied().collect(),
@@ -607,6 +650,52 @@ impl Vm {
         drop(state);
         self.start_jit()?;
         Ok(snapshot)
+    }
+
+    /// The parts of the memory that show the image and are in use, and which
+    /// of their pages that are.
+    fn shown(&mut self) -> Result<(Vec<Shown>, Vec<u32>)> {
+        let chunk = self.shared.platform.image.chunk as u32;
+        let all: Vec<_> = self.shared.state().shown.iter().map(|(at, image)| (*at, *image)).collect();
+        let (mut parts, mut same) = (Vec::new(), Vec::new());
+        for (at, image) in all {
+            let before = same.len();
+            let pages = chunk - image % chunk;
+            for i in (0..pages).step_by(64) {
+                let mask = self.cpu.f.chunk_same.call(&mut self.cpu.store, (image + i, (at + i) * PAGE as u32))?;
+                same.extend((0..64.min(pages - i)).filter(|n| mask >> n & 1 != 0).map(|n| at + i + n));
+            }
+            if let (Some(first), Some(last)) = (same.get(before), same.last()) {
+                parts.push(Shown { at: *first, image: image + (first - at), count: last - first + 1 });
+            }
+        }
+        Ok((parts, same))
+    }
+
+    fn show(&mut self, shown: &[Shown]) -> Result<()> {
+        let image = self.shared.platform.image.clone();
+        for s in shown {
+            let id = s.image / image.chunk as u32;
+            let (at, offset, len) = (s.at as usize * PAGE, s.image as usize * PAGE, s.count as usize * PAGE);
+            if s.image as usize + s.count as usize > image.pages || (s.image + s.count.max(1) - 1) / image.chunk as u32 != id {
+                return Err(Error::Vm("damaged snapshot".into()));
+            }
+            let map = self.shared.map.get().expect("the first CPU is complete").clone();
+            if let Some(file) = image.shared(id) {
+                if map.show(at, file, offset as u64, len)? {
+                    self.shared.state().shown.insert(s.at, s.image);
+                    continue;
+                }
+            }
+            let d = image.chunk(id).map_err(|e| Error::Image(format!("chunk {id}: {e}")))?;
+            let from = offset - id as usize * image.chunk * PAGE;
+            let to = self.cpu.memory.data_mut(&mut self.cpu.store).get_mut(at..at + len).ok_or_else(|| Error::Vm("damaged snapshot".into()))?;
+            // The last page of a file may be short.
+            let d = &d[from.min(d.len())..(from + len).min(d.len())];
+            to[..d.len()].copy_from_slice(d);
+            to[d.len()..].fill(0);
+        }
+        Ok(())
     }
 
     pub fn template(mut self) -> Result<Template> {

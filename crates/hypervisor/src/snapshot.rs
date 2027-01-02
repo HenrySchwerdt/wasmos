@@ -89,6 +89,7 @@ impl Template {
         Snapshot {
             template: self.clone(),
             size: self.memory.data_size(&self.pristine),
+            shown: Vec::new(),
             pages: Pages::default(),
             offset: self.clock - now,
             pids: self.pids.clone(),
@@ -101,10 +102,20 @@ impl Template {
 pub struct Snapshot {
     pub template: Arc<Template>,
     pub size: usize,
+    /// Parts that show the image
+    pub shown: Vec<Shown>,
     pub pages: Pages,
     pub offset: f64,
     pub pids: Vec<i32>,
     pub sockets: Vec<u32>,
+}
+
+/// A part of the memory that shows a part of a chunk of the image, in pages.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown {
+    pub at: u32,
+    pub image: u32,
+    pub count: u32,
 }
 
 /// Changed pages, as difference to the template so that they pack well.
@@ -123,12 +134,27 @@ fn xor(a: &mut [u8], b: &[u8]) {
 }
 
 impl Pages {
-    pub fn take(all: &[u8], template: &Template) -> Self {
-        Self::pack(all, written(all), |n| template.page(n))
+    /// `same` are the pages that `shown` will show as they are, in order.
+    pub fn take(all: &[u8], template: &Template, shown: &[Shown], same: &[u32]) -> Self {
+        let mut ranges = Vec::new();
+        let parts = shown.iter().map(|s| s.at as usize..(s.at + s.count) as usize);
+        for mut r in written(all) {
+            for p in parts.clone() {
+                if p.start < r.end && p.end > r.start {
+                    ranges.push(r.start..p.start.max(r.start));
+                    r.start = p.end.min(r.end);
+                }
+            }
+            ranges.push(r);
+        }
+        let mut pages: Vec<(usize, bool)> = ranges.into_iter().flatten().map(|n| (n, false)).collect();
+        // The rest there has to be put back in any case.
+        pages.extend(parts.flatten().filter(|n| same.binary_search(&(*n as u32)).is_err()).map(|n| (n, true)));
+        Self::pack(all, pages, |n| template.page(n))
     }
     /// Everything that is not zero
     pub fn all(all: &[u8]) -> Self {
-        Self::pack(all, vec![0..all.len() / PAGE], |_| &ZERO)
+        Self::pack(all, (0..all.len() / PAGE).map(|n| (n, false)), |_| &ZERO)
     }
 
     pub fn parts(&self) -> (&[u32], &[Box<[u8]>]) {
@@ -139,26 +165,25 @@ impl Pages {
         whole.then(|| Self(Arc::new(Packed { numbers, blocks: blocks.into_iter().map(Into::into).collect() })))
     }
 
-    fn pack<'a>(all: &'a [u8], ranges: Vec<std::ops::Range<usize>>, base: impl Fn(usize) -> &'a [u8]) -> Self {
+    /// Pages with `true` are also kept if they did not change.
+    fn pack<'a>(all: &'a [u8], pages: impl IntoIterator<Item = (usize, bool)>, base: impl Fn(usize) -> &'a [u8]) -> Self {
         let mut r = Packed::default();
         let mut raw = Vec::with_capacity(BLOCK * PAGE);
         let mut pack = |raw: &mut Vec<u8>| {
             r.blocks.push(lz4_flex::block::compress(raw).into());
             raw.clear();
         };
-        for range in ranges {
-            for n in range {
-                let (page, base) = (&all[n * PAGE..(n + 1) * PAGE], base(n));
-                if page == base {
-                    continue;
-                }
-                r.numbers.push(n as u32);
-                let at = raw.len();
-                raw.extend_from_slice(page);
-                xor(&mut raw[at..], base);
-                if raw.len() == BLOCK * PAGE {
-                    pack(&mut raw);
-                }
+        for (n, always) in pages {
+            let (page, base) = (&all[n * PAGE..(n + 1) * PAGE], base(n));
+            if page == base && !always {
+                continue;
+            }
+            r.numbers.push(n as u32);
+            let at = raw.len();
+            raw.extend_from_slice(page);
+            xor(&mut raw[at..], base);
+            if raw.len() == BLOCK * PAGE {
+                pack(&mut raw);
             }
         }
         if !raw.is_empty() {
@@ -168,14 +193,19 @@ impl Pages {
         Self(Arc::new(r))
     }
 
-    /// `all` is the memory of a new instance of the template.
-    pub fn put(&self, all: &mut [u8]) -> Result<()> {
+    /// `all` is the memory of a new instance of the template, which may show
+    /// something else where pages follow.
+    pub fn put(&self, all: &mut [u8], template: Option<&Template>) -> Result<()> {
         let mut raw = vec![0; BLOCK * PAGE];
         for (numbers, block) in self.0.numbers.chunks(BLOCK).zip(&self.0.blocks) {
             lz4_flex::block::decompress_into(block, &mut raw).map_err(|e| Error::Vm(format!("damaged snapshot: {e}")))?;
             for (n, d) in numbers.iter().zip(raw.chunks(PAGE)) {
                 let at = *n as usize * PAGE;
-                xor(all.get_mut(at..at + PAGE).ok_or_else(|| Error::Vm("damaged snapshot".into()))?, d);
+                let page = all.get_mut(at..at + PAGE).ok_or_else(|| Error::Vm("damaged snapshot".into()))?;
+                page.copy_from_slice(d);
+                if let Some(t) = template {
+                    xor(page, t.page(*n as usize));
+                }
             }
         }
         Ok(())
@@ -272,12 +302,13 @@ mod tests {
         let differ: Vec<u32> = (0..all.len() / PAGE).filter(|n| all[n * PAGE..][..PAGE] != *t.page(*n)).map(|n| n as u32).collect();
         #[cfg(target_os = "linux")]
         assert!(written.as_ref().is_some_and(|w| w.iter().map(|r| r.len()).sum::<usize>() < 400), "{written:?}");
-        let pages = Pages::take(all, &t);
+        let pages = Pages::take(all, &t, &[], &[]);
         assert_eq!(pages.0.numbers, differ);
         let (mut s2, m2) = instance(8);
-        pages.put(m2.data_mut(&mut s2)).unwrap();
+        pages.put(m2.data_mut(&mut s2), Some(&t)).unwrap();
         assert!(m2.data(&s2) == m.data(&s));
         // No instance changed the template.
         assert!(t.memory.data(&t.pristine) == image);
     }
 }
+

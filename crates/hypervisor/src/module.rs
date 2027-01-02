@@ -53,6 +53,8 @@ pub struct Ready {
     /// Which regions it has, for the function `jit_ready` of the VM
     pub list: Vec<u8>,
     pub regions: u32,
+    /// Stands for all of it, not 0
+    pub id: u32,
 }
 
 impl Compiler {
@@ -118,7 +120,7 @@ impl Compiler {
             }
         };
         let regions = (list.len() as u32 - 8) / 10;
-        Ok(Ready { module, list, regions })
+        Ok(Ready { module, list, regions, id: self.hash(&[code]) as u32 | 1 })
     }
 
     fn has_fma(engine: &Engine) -> wasmtime::Result<bool> {

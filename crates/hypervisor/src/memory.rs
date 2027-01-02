@@ -4,9 +4,10 @@
 use std::cell::Cell;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::fs::File;
+use std::sync::{Arc, OnceLock};
 
-use rustix::mm::{mmap_anonymous, mprotect, munmap, MapFlags, MprotectFlags, ProtFlags};
+use rustix::mm::{mmap, mmap_anonymous, mprotect, munmap, MapFlags, MprotectFlags, ProtFlags};
 use wasmtime::{LinearMemory, MemoryCreator, MemoryImage, MemoryRequest, Result};
 
 pub struct Map {
@@ -17,6 +18,19 @@ pub struct Map {
     /// Its first contents are an image that was mapped, not data that an
     /// instance copies there.
     image: AtomicBool,
+    /// Parts that show a file
+    files: AtomicUsize,
+}
+/// The same in this process. The system has a limit, which other things need
+/// as well.
+static FILES: AtomicUsize = AtomicUsize::new(0);
+fn most_files() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok().and_then(|s| s.trim().parse::<usize>().ok());
+        // Each makes up to three of one.
+        limit.unwrap_or(65530) / 6
+    })
 }
 // SAFETY: only an address. Who uses the memory has to follow the rules of
 // crates/core/src/smp.rs.
@@ -27,7 +41,7 @@ impl Map {
     fn new(size: usize, whole: usize) -> Result<Self> {
         // SAFETY: a new mapping
         let start = unsafe { mmap_anonymous(null_mut(), whole, ProtFlags::empty(), MapFlags::PRIVATE | MapFlags::NORESERVE)? };
-        let map = Self { start: start.cast(), whole, size: AtomicUsize::new(0), image: AtomicBool::new(false) };
+        let map = Self { start: start.cast(), whole, size: AtomicUsize::new(0), image: AtomicBool::new(false), files: AtomicUsize::new(0) };
         map.grow(size)?;
         Ok(map)
     }
@@ -37,6 +51,29 @@ impl Map {
     pub fn has_image(&self) -> bool {
         self.image.load(Ordering::Acquire)
     }
+    /// Show a part of a file at `at`; what is written there stays here. False
+    /// if that is not possible, and then the contents are undefined.
+    pub fn show(&self, at: usize, file: &File, offset: u64, len: usize) -> Result<bool> {
+        let host = rustix::param::page_size();
+        let fits = at.checked_add(len).is_some_and(|end| end <= self.size());
+        if !fits || at % host != 0 || len % host != 0 || offset % host as u64 != 0 || FILES.load(Ordering::Relaxed) >= most_files() {
+            return Ok(false);
+        }
+        let (prot, flags) = (ProtFlags::READ | ProtFlags::WRITE, MapFlags::PRIVATE | MapFlags::FIXED | MapFlags::NORESERVE);
+        // SAFETY: the guest gave this part of its memory away for it.
+        unsafe {
+            let place = self.start.add(at).cast();
+            if mmap(place, len, prot, flags, file, offset).is_err() {
+                // There may be a hole now.
+                mmap_anonymous(place, len, prot, flags)?;
+                return Ok(false);
+            }
+        }
+        FILES.fetch_add(1, Ordering::Relaxed);
+        self.files.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
     /// Only one thread at a time may do this.
     fn grow(&self, size: usize) -> Result<()> {
         let old = self.size();
@@ -51,6 +88,7 @@ impl Map {
 }
 impl Drop for Map {
     fn drop(&mut self) {
+        FILES.fetch_sub(*self.files.get_mut(), Ordering::Relaxed);
         // SAFETY: the last one who knew it is gone.
         let _ = unsafe { munmap(self.start.cast(), self.whole) };
     }

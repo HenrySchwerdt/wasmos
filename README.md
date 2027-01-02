@@ -90,6 +90,10 @@ cargo test --profile server -p wasmos-hypervisor
 The first start with `--code` compiles it all, which takes some seconds; the
 cache keeps the machine code (60 MB) for later.
 
+VMs share what is the same for all: their template, the code that was compiled in
+advance, and the files of the image, which each of them maps from one unpacked
+copy in the cache (or in memory without one). What a VM writes stays its own.
+
 `Vm::export` turns a VM with its running programs into bytes, and
 `Hypervisor::import` continues it, also on another machine that has the same
 version, image and template (`export_template`).

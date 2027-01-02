@@ -152,9 +152,43 @@ impl Image {
                 }
             }
         }
+        self.arrived(chunk);
+    }
+    fn arrived(&mut self, chunk: u32) {
         self.requested.remove(&chunk);
         self.loaded += 1;
         bump();
+    }
+
+    /// Frames in a row for a chunk that the host will put there itself. `None`
+    /// if that is not possible; `supply` always is.
+    pub fn place(&mut self, chunk: u32) -> Option<FrameId> {
+        let all = self.chunk(chunk);
+        if all.is_empty() || self.frames[all].iter().any(|f| *f != 0) {
+            return None;
+        }
+        pool().alloc_run(self.chunk_pages as usize)
+    }
+    /// The chunk is at `first`, where `place` wanted it.
+    pub fn placed(&mut self, chunk: u32, first: FrameId, ok: bool) {
+        let all = self.chunk(chunk);
+        let used = if ok { all.len() as u32 } else { 0 };
+        (first + used..first + self.chunk_pages).for_each(|f| pool().dec(f));
+        if ok {
+            self.frames[all].iter_mut().zip(first..).for_each(|(slot, f)| *slot = f);
+            self.arrived(chunk);
+        }
+    }
+    /// Its pages
+    fn chunk(&self, chunk: u32) -> std::ops::Range<usize> {
+        let n = self.frames.len();
+        let first = (chunk as usize * self.chunk_pages as usize).min(n);
+        first..(first + self.chunk_pages as usize).min(n)
+    }
+    /// Which of the 64 pages from `page` on are in the memory from `at` on
+    pub fn same(&self, page: u32, at: *const u8) -> u64 {
+        let pages = self.frames.iter().skip(page as usize).take(64);
+        pages.zip(0..).filter(|(f, i)| **f != 0 && std::ptr::eq(pool().ptr(**f), at.wrapping_add(i * PAGE))).fold(0, |m, (_, i)| m | 1 << i)
     }
 
     /// Free cached pages that no process maps, except those that somebody

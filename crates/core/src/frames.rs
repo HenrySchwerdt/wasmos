@@ -77,6 +77,28 @@ impl Pool {
         id
     }
 
+    /// `n` free frames in a row, at a multiple of `n`. Their contents stay
+    /// undefined. Only takes new memory while there is less than the limit.
+    pub fn alloc_run(&mut self, n: usize) -> Option<FrameId> {
+        if n == 0 || CHUNK % n != 0 {
+            return None;
+        }
+        let free = |m: &[Meta]| m.iter().all(|m| m.rc == 0);
+        // Single frames come from the other end.
+        let first = match self.meta.chunks_exact(n).rposition(free) {
+            Some(i) => i * n,
+            None if self.meta.len() + CHUNK <= self.limit => {
+                self.grow();
+                self.meta.len() - n
+            }
+            None => return None,
+        };
+        let run = first..first + n;
+        self.free.retain(|f| !run.contains(&(*f as usize)));
+        self.meta[run].iter_mut().for_each(|m| m.rc = 1);
+        Some(first as u32)
+    }
+
     pub fn alloc_zeroed(&mut self) -> FrameId {
         let id = self.alloc_raw();
         unsafe { core::ptr::write_bytes(self.ptr(id), 0, PAGE) };
@@ -182,7 +204,12 @@ impl Pool {
     /// Clear free frames so that a snapshot can leave them out.
     pub fn scrub(&mut self) {
         for id in &self.free {
-            self.slice(*id).fill(0);
+            let page = self.slice(*id);
+            // A look at it costs no memory of its own.
+            // SAFETY: all bits are valid.
+            if unsafe { page.align_to::<u128>().1 }.iter().any(|v| *v != 0) {
+                page.fill(0);
+            }
         }
     }
 
