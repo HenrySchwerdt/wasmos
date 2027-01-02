@@ -123,6 +123,11 @@ fn run(dir: &Path, argv: &[String]) -> Fallible<i32> {
         let (g, h) = p.split_once('=').ok_or("WASMOS_PUT needs guest=host")?;
         k.put_file(g.as_bytes(), &std::fs::read(h)?, 0o755);
     }
+    // A display of this size, which nobody looks at: WASMOS_DISPLAY=1280x720
+    if let Ok(size) = std::env::var("WASMOS_DISPLAY") {
+        let (w, h) = size.split_once('x').ok_or("WASMOS_DISPLAY needs WIDTHxHEIGHT")?;
+        k.plug_display(w.parse()?, h.parse()?);
+    }
     let boot = t0.elapsed();
     let argv: Vec<Vec<u8>> = argv.iter().map(|s| s.as_bytes().to_vec()).collect();
     let env: Vec<Vec<u8>> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LANG=C.UTF-8", "TERM=xterm"].iter().map(|s| s.as_bytes().to_vec()).collect();

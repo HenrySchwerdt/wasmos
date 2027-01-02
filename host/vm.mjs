@@ -1,6 +1,7 @@
 // Platform-neutral host for the wasmos VM. Works in Node, browsers and
 // Cloudflare Workers; the platform supplies image loading and TCP.
 
+import { Display } from './display.mjs';
 import { Scheduler } from './scheduler.mjs';
 
 const te = new TextEncoder();
@@ -361,6 +362,7 @@ export class VM {
       this.fail(e);
       return 'wait';
     }
+    this.screen?.update();
     if (this.paused) {
       this.paused = false;
       for (const s of this.sockets.values()) s.resume?.();
@@ -402,6 +404,14 @@ export class VM {
     this.processes.set(pid, proc);
     this.wake();
     return proc;
+  }
+
+  /**
+   * Plug in a display with keyboard and pointer: /dev/dri and /dev/input in the
+   * guest. See `Display` for `surface`. Another call shows it somewhere else.
+   */
+  display(surface, size = { width: 1280, height: 720 }) {
+    return (this.screen = new Display(this, surface, size));
   }
 
   /** Run a shell command (or argv) to its end and collect the output. */

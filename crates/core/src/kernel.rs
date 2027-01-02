@@ -675,7 +675,7 @@ impl Kernel {
                 _ => None,
             }).collect::<Vec<_>>()
         });
-        t.chain(a).chain(f).min()
+        t.chain(a).chain(f).chain(crate::drm::card().and_then(|c| c.deadline())).min()
     }
 
     fn fire_timers(&mut self, now: u64) {
@@ -684,6 +684,9 @@ impl Kernel {
             let a = &mut self.procs.get_mut(&pid).unwrap().alarm;
             a.0 = if a.1 == 0 { 0 } else { now + a.1 };
             self.signal_proc(pid, SIGALRM, (0, 0x80, 0));
+        }
+        if let Some(c) = crate::drm::card() {
+            c.tick(now);
         }
         // A timerfd that expires must wake its readers.
         for t in self.others() {

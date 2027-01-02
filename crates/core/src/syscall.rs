@@ -7,7 +7,7 @@ use crate::fs::{dir_path, Inode, InodeRef, Kind};
 use crate::kernel::*;
 use crate::lock;
 use crate::mm::{Vma, TASK_SIZE};
-use crate::net::{pair, Addr, Sock, SockState, AF_INET, AF_UNIX, SOCK_STREAM};
+use crate::net::{pair, Addr, Sock, SockState, AF_INET, AF_NETLINK, AF_UNIX, SOCK_DGRAM, SOCK_STREAM};
 use crate::procfs::ProcNode;
 use crate::signal::Action;
 use std::cell::{Cell, RefCell};
@@ -347,8 +347,18 @@ impl Kernel {
             38 | 276 => self.rename(t, a, if nr == 276 { a[4] } else { 0 }),
             39 | 40 => Ok(0),
             43 | 44 => {
-                let n = if nr == 43 { self.at(t, AT_FDCWD as u64, a[0], true)?.node()? } else { fd(a[0])?.inode().cloned().unwrap_or(self.root.clone()) };
-                let ty: u64 = if matches!(n.kind, Kind::Proc(_)) { 0x9fa0 } else { 0xef53 };
+                let (n, path) = if nr == 43 {
+                    let r = self.at(t, AT_FDCWD as u64, a[0], true)?;
+                    (r.node()?, found_path(&r))
+                } else {
+                    let f = fd(a[0])?;
+                    (f.inode().cloned().unwrap_or(self.root.clone()), f.path.clone())
+                };
+                let ty: u64 = match &n.kind {
+                    Kind::Proc(_) => 0x9fa0,
+                    _ if path == b"/sys" || path.starts_with(b"/sys/") => 0x6265_6572,
+                    _ => 0xef53,
+                };
                 let s: [u64; 15] = [ty, 4096, 4 << 20, 3 << 20, 3 << 20, 1 << 20, 900_000, 0, 255, 4096, 0, 0, 0, 0, 0];
                 let b: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
                 mm.write(a[1], &b)?;
@@ -1082,6 +1092,10 @@ impl Kernel {
                 let ty = a[1] as u32 & 0xf;
                 match (a[0] as u32, ty) {
                     (AF_UNIX, 1 | 2 | 5) | (AF_INET, 1 | 2) => {}
+                    // Only news about devices
+                    (AF_NETLINK, 2 | 3) if a[2] == 15 => {
+                        return self.new_fd(t, FileKind::Sock(Sock::new(AF_NETLINK, SOCK_DGRAM)), a[1], b"socket:[4]");
+                    }
                     (AF_INET, _) => return Err(EPROTONOSUPPORT.into()),
                     _ => return Err(EAFNOSUPPORT.into()),
                 }
@@ -1147,11 +1161,11 @@ impl Kernel {
                 sock(&f)?;
                 let to = if a[4] != 0 { Some(self.read_addr(t, a[4], a[5])?) } else { None };
                 let d = mm.bytes(a[1], (a[2] as usize).min(MAX_IO))?;
-                self.send(t, &f, &d, to, a[3])
+                self.send(t, &f, &d, to, a[3], Vec::new())
             }
             207 => {
                 let f = fd(a[0])?;
-                let (d, from) = self.recv(t, &f, a[2] as usize, a[3])?;
+                let (d, from, _) = self.recv(t, &f, a[2] as usize, a[3])?;
                 mm.write(a[1], &d)?;
                 let dom = sock(&f)?.domain;
                 self.write_addr(t, &from, dom, a[4], a[5])?;
@@ -1478,7 +1492,7 @@ impl Kernel {
                     }
                     FileKind::Console(Slave::new(&c), 1)
                 }
-                _ => return Err(ENXIO.into()),
+                _ => self.open_device(t, &n)?,
             },
             Kind::Fifo(p) => {
                 let acc = flags & O_ACCMODE;
@@ -1560,6 +1574,8 @@ impl Kernel {
                 }
             }
             FileKind::Idle => Err(EAGAIN),
+            FileKind::Card(c) => c.read(max),
+            FileKind::Input(c) => c.read(max),
             _ => Err(EINVAL),
         }
     }
@@ -1693,7 +1709,7 @@ impl Kernel {
                 }
                 return Ok(d.len());
             }
-            FileKind::Null | FileKind::Zero | FileKind::Random | FileKind::Bytes(..) => return Ok(d.len()),
+            FileKind::Null | FileKind::Zero | FileKind::Random | FileKind::Bytes(..) | FileKind::Input(_) => return Ok(d.len()),
             FileKind::Full => return Err(ENOSPC.into()),
             FileKind::Event(v, _) => {
                 if d.len() < 8 {
@@ -1728,7 +1744,7 @@ impl Kernel {
             FileKind::Sock(s) => {
                 let mut done = t.progress;
                 loop {
-                    match self.sock_sendto(s, &d[done..], None) {
+                    match self.sock_sendto(s, &d[done..], None, &mut Vec::new()) {
                         Ok(n) => {
                             done += n;
                             if done >= d.len() || partial || f.nonblock() {
@@ -1947,9 +1963,10 @@ impl Kernel {
         }
     }
 
-    fn ioctl(&mut self, t: &Task, a: [u64; 6]) -> Res<i64> {
+    fn ioctl(&mut self, t: &mut Task, a: [u64; 6]) -> Res<i64> {
         let f = t.files.borrow().get(a[0] as i32)?;
-        let mm = t.mm.get();
+        let mm = t.mm.clone();
+        let mm = mm.get();
         match a[1] as u32 {
             0x5421 => {
                 let on = mm.r32(a[2])? != 0;
@@ -1979,9 +1996,13 @@ impl Kernel {
                 mm.w32(a[2], n as u32)?;
                 return Ok(0);
             }
+            // DMA_BUF_IOCTL_SYNC
+            0x4008_6200 if f.inode().is_some_and(crate::drm::is_buffer) => return Ok(0),
             _ => {}
         }
         let (c, master) = match &f.kind {
+            FileKind::Card(c) => return c.ioctl(t, a[1] as u32, a[2]),
+            FileKind::Input(c) => return c.ioctl(t, a[1] as u32, a[2]),
             FileKind::Console(c, _) if c.tty => (c.console(), false),
             FileKind::Master(m) => (&m.0, true),
             _ => return Err(ENOTTY.into()),
@@ -2079,6 +2100,8 @@ impl Kernel {
                 if pending & set.get() != 0 { POLLIN } else { 0 }
             }
             FileKind::Idle => 0,
+            FileKind::Card(c) => c.poll(),
+            FileKind::Input(c) => c.poll(),
             _ => POLLIN | POLLOUT,
         }
     }
@@ -2251,12 +2274,16 @@ impl Kernel {
 
     // --- sockets ---------------------------------------------------------------------
 
-    fn send(&mut self, t: &mut Task, f: &FileRef, d: &[u8], to: Option<Addr>, flags: u64) -> Res<i64> {
+    fn send(&mut self, t: &mut Task, f: &FileRef, d: &[u8], to: Option<Addr>, flags: u64, mut files: Vec<FileRef>) -> Res<i64> {
         let s = sock(f)?;
         let nb = f.nonblock() || flags & 0x40 != 0;
         let mut done = t.progress;
+        if done > 0 {
+            // They went with the first part.
+            files.clear();
+        }
         let r = loop {
-            match self.sock_sendto(&s, &d[done..], to.clone()) {
+            match self.sock_sendto(&s, &d[done..], to.clone(), &mut files) {
                 Ok(n) => {
                     done += n;
                     if done >= d.len() || nb {
@@ -2277,7 +2304,7 @@ impl Kernel {
         Ok(r? as i64)
     }
 
-    fn recv(&mut self, t: &mut Task, f: &FileRef, max: usize, flags: u64) -> Res<(Vec<u8>, Addr)> {
+    fn recv(&mut self, t: &mut Task, f: &FileRef, max: usize, flags: u64) -> Res<(Vec<u8>, Addr, Vec<FileRef>)> {
         let s = sock(f)?;
         match s.recv(max.min(MAX_IO), flags & 2 != 0) {
             Ok(r) => {
@@ -2302,7 +2329,22 @@ impl Kernel {
         for (va, len) in self.iovec(t, iov, n)? {
             d.extend(mm.bytes(va, len.min(MAX_IO))?);
         }
-        self.send(t, &f, &d, to, flags)
+        let mut files = Vec::new();
+        let (mut at, end) = (mm.r64(msg + 32)?, mm.r64(msg + 32)? + mm.r64(msg + 40)?.min(MAX_IO as u64));
+        while at != 0 && at + 16 <= end {
+            let len = mm.r64(at)?.min(end - at);
+            if len < 16 {
+                return Err(EINVAL.into());
+            }
+            // SCM_RIGHTS
+            if (mm.r32(at + 8)?, mm.r32(at + 12)?) == (1, 1) {
+                for i in 0..(len - 16) / 4 {
+                    files.push(t.files.borrow().get(mm.r32(at + 16 + i * 4)? as i32)?);
+                }
+            }
+            at += len.next_multiple_of(8);
+        }
+        self.send(t, &f, &d, to, flags, files)
     }
 
     fn recvmsg(&mut self, t: &mut Task, fd: u64, msg: u64, flags: u64) -> Res<i64> {
@@ -2311,7 +2353,7 @@ impl Kernel {
         let mm = mmr.get();
         let (name, iov, n) = (mm.r64(msg)?, mm.r64(msg + 16)?, mm.r64(msg + 24)?);
         let iov = self.iovec(t, iov, n)?;
-        let (d, from) = self.recv(t, &f, iov.iter().map(|v| v.1).sum(), flags)?;
+        let (d, from, files) = self.recv(t, &f, iov.iter().map(|v| v.1).sum(), flags)?;
         let mut s = &d[..];
         for (va, len) in iov {
             let n = len.min(s.len());
@@ -2322,8 +2364,30 @@ impl Kernel {
         if name != 0 {
             self.write_addr(t, &from, dom, name, msg + 8)?;
         }
-        mm.w64(msg + 40, 0)?;
-        mm.w32(msg + 48, 0)?;
+        let (control, room) = (mm.r64(msg + 32)?, mm.r64(msg + 40)? as usize);
+        let (mut used, mut out) = (0, 0);
+        if !files.is_empty() {
+            let fit = room.saturating_sub(16) / 4;
+            let n = files.len().min(fit);
+            // MSG_CTRUNC
+            out = if n < files.len() { 8 } else { 0 };
+            if n > 0 {
+                used = 16 + n * 4;
+                mm.write(control, &[(used as u64).to_le_bytes(), 0x1_0000_0001u64.to_le_bytes()].concat())?;
+            }
+            for (i, f) in files.into_iter().take(n).enumerate() {
+                let fd = t.files.borrow_mut().add(f, 0, flags & 0x4000_0000 != 0)?;
+                mm.w32(control + 16 + i as u64 * 4, fd as u32)?;
+            }
+        }
+        if dom == AF_NETLINK && room >= 28 {
+            // SCM_CREDENTIALS: from the kernel
+            let b = [28u64.to_le_bytes(), 0x2_0000_0001u64.to_le_bytes(), [0; 8]].concat();
+            mm.write(control, &[&b[..], &[0; 4]].concat())?;
+            used = 28;
+        }
+        mm.w64(msg + 40, used.next_multiple_of(8).min(room) as u64)?;
+        mm.w32(msg + 48, out)?;
         Ok(d.len() as i64)
     }
 
@@ -2341,6 +2405,7 @@ impl Kernel {
             match &f.kind {
                 FileKind::Inode(i) if matches!(i.kind, Kind::File(_)) => Some((i.clone(), a[5])),
                 FileKind::Zero => None,
+                FileKind::Card(c) => Some(c.map(a[5])?),
                 _ => return Err(ENODEV.into()),
             }
         } else if shared {
@@ -2831,8 +2896,8 @@ impl Stat {
     }
     fn pack_x(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(256);
-        // STATX_BASIC_STATS
-        b.extend(0x7ffu32.to_le_bytes());
+        // STATX_BASIC_STATS and MNT_ID
+        b.extend(0x17ffu32.to_le_bytes());
         b.extend(4096u32.to_le_bytes());
         b.extend(0u64.to_le_bytes());
         for v in [self.nlink, self.uid, self.gid, self.mode & 0xffff] {
@@ -2849,6 +2914,8 @@ impl Stat {
         for v in [(self.rdev >> 8) as u32, self.rdev as u32 & 255, 0, 1 + self.proc as u32] {
             b.extend(v.to_le_bytes());
         }
+        // Number of the mount, as in /proc/self/mountinfo
+        b.extend((1 + self.proc as u64).to_le_bytes());
         b.resize(256, 0);
         b
     }

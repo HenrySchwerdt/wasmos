@@ -15,6 +15,7 @@ use std::rc::{Rc, Weak};
 
 pub const AF_UNIX: u32 = 1;
 pub const AF_INET: u32 = 2;
+pub const AF_NETLINK: u32 = 16;
 pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 
@@ -24,6 +25,8 @@ pub enum Addr {
     /// Path or abstract name (leading zero).
     Unix(Vec<u8>),
     Inet([u8; 4], u16),
+    /// Port and groups of a netlink socket
+    Netlink(u32, u32),
 }
 
 #[derive(Default)]
@@ -69,6 +72,9 @@ pub struct Net {
     pub conns: HashMap<u32, Weak<RefCell<Conn>>>,
     listeners: HashMap<Addr, Weak<Sock>>,
     names: Vec<String>,
+    /// Who wants to know about devices, and how many events there were
+    monitors: Vec<Weak<Sock>>,
+    pub events: u32,
 }
 
 impl Sock {
@@ -84,7 +90,8 @@ impl Sock {
         })
     }
 
-    pub fn recv(&self, max: usize, peek: bool) -> Result<(Vec<u8>, Addr), i32> {
+    /// Data, its sender, and open files that came along
+    pub fn recv(&self, max: usize, peek: bool) -> Result<(Vec<u8>, Addr, Vec<FileRef>), i32> {
         let from = self.peer.borrow().clone();
         match &mut *self.state.borrow_mut() {
             SockState::Stream(Some(r), _) => {
@@ -93,35 +100,36 @@ impl Sock {
                     if p.buf.is_empty() && p.writers > 0 {
                         return Err(EAGAIN);
                     }
-                    return Ok((p.buf.iter().take(max).copied().collect(), from));
+                    return Ok((p.buf.iter().take(max).copied().collect(), from, Vec::new()));
                 }
-                Ok((r.read(max)?, from))
+                let (d, files) = r.receive(max)?;
+                Ok((d, from, files))
             }
-            SockState::Stream(None, _) => Ok((Vec::new(), from)),
+            SockState::Stream(None, _) => Ok((Vec::new(), from, Vec::new())),
             SockState::Host(_, c) => {
                 let mut c = c.borrow_mut();
                 if c.state == 2 && c.rx.is_empty() {
-                    return Ok((Vec::new(), from));
+                    return Ok((Vec::new(), from, Vec::new()));
                 }
                 if c.rx.is_empty() {
-                    return if c.eof { Ok((Vec::new(), from)) } else { Err(EAGAIN) };
+                    return if c.eof { Ok((Vec::new(), from, Vec::new())) } else { Err(EAGAIN) };
                 }
                 let n = max.min(c.rx.len());
                 let v = if peek { c.rx.iter().take(n).copied().collect() } else { c.rx.drain(..n).collect() };
-                Ok((v, from))
+                Ok((v, from, Vec::new()))
             }
             SockState::Dgram(q) => {
                 let (mut d, a) = (if peek { q.front().cloned() } else { q.pop_front() }).ok_or(EAGAIN)?;
                 d.truncate(max);
-                Ok((d, a))
+                Ok((d, a, Vec::new()))
             }
             _ => Err(ENOTCONN),
         }
     }
 
-    pub fn send(&self, data: &[u8]) -> Result<usize, i32> {
+    pub fn send(&self, data: &[u8], files: &mut Vec<FileRef>) -> Result<usize, i32> {
         match &mut *self.state.borrow_mut() {
-            SockState::Stream(_, Some(w)) => w.write(data),
+            SockState::Stream(_, Some(w)) => w.send(data, files),
             SockState::Stream(_, None) => Err(EPIPE),
             SockState::Host(id, c) => match c.borrow().state {
                 0 => Err(EAGAIN),
@@ -199,6 +207,32 @@ pub fn pair() -> ((End, End), (End, End)) {
     (x, y)
 }
 
+impl Net {
+    /// Tell everybody who listens about a device: group 1 as the kernel does,
+    /// group 2 as udevd.
+    pub fn uevent(&mut self, title: &str, properties: &str) {
+        let plain = [title.as_bytes(), b"\0", properties.as_bytes()].concat();
+        let mut full = b"libudev\0\xfe\xed\xca\xfe".to_vec();
+        // Size of this header, place and size of the properties; the rest is
+        // for filters.
+        for v in [40, 40, properties.len() as u32, 0, 0, 0, 0] {
+            full.extend(v.to_le_bytes());
+        }
+        full.extend(properties.as_bytes());
+        for m in self.monitors.iter().filter_map(|m| m.upgrade()) {
+            let Addr::Netlink(_, groups) = *m.local.borrow() else { continue };
+            if let SockState::Dgram(q) = &mut *m.state.borrow_mut() {
+                for (group, d) in [(1, &plain), (2, &full)] {
+                    if groups & group != 0 && q.len() < 64 {
+                        q.push_back((d.clone(), Addr::Netlink(0, group)));
+                    }
+                }
+            }
+        }
+        bump();
+    }
+}
+
 impl Kernel {
     // --- host side -------------------------------------------------------------
 
@@ -247,6 +281,10 @@ impl Kernel {
                 Ok(if p.is_empty() { Addr::None } else { Addr::Unix(p.to_vec()) })
             }
             AF_INET if len >= 8 => Ok(Addr::Inet([b[4], b[5], b[6], b[7]], u16::from_be_bytes([b[2], b[3]]))),
+            AF_NETLINK if len >= 12 => {
+                let v = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+                Ok(Addr::Netlink(v(4), v(8)))
+            }
             0 => Ok(Addr::None),
             _ => Err(EAFNOSUPPORT.into()),
         }
@@ -269,6 +307,7 @@ impl Kernel {
                 b.extend(ip);
                 b.extend([0; 8]);
             }
+            Addr::Netlink(port, groups) => b.extend([0, *port, *groups].iter().flat_map(|v| v.to_le_bytes()).skip(2)),
             Addr::None if domain == AF_INET => b.extend([0; 14]),
             Addr::None => {}
         }
@@ -307,6 +346,11 @@ impl Kernel {
                     return Err(EADDRINUSE.into());
                 }
                 Addr::Inet(ip, p)
+            }
+            Addr::Netlink(port, groups) => {
+                self.net.monitors.retain(|m| m.strong_count() > 0);
+                self.net.monitors.push(Rc::downgrade(s));
+                Addr::Netlink(if port == 0 { Rc::as_ptr(s) as usize as u32 } else { port }, groups)
             }
             a => a,
         };
@@ -420,9 +464,9 @@ impl Kernel {
         Ok(n)
     }
 
-    pub fn sock_sendto(&mut self, s: &Rc<Sock>, data: &[u8], to: Option<Addr>) -> Result<usize, i32> {
+    pub fn sock_sendto(&mut self, s: &Rc<Sock>, data: &[u8], to: Option<Addr>, files: &mut Vec<FileRef>) -> Result<usize, i32> {
         if s.ty != SOCK_DGRAM || !matches!(&*s.state.borrow(), SockState::Dgram(_)) {
-            return s.send(data);
+            return s.send(data, files);
         }
         let to = match to {
             Some(a) if a != Addr::None => a,

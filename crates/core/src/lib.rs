@@ -4,11 +4,14 @@
 //! system-call level, so there is nothing to boot and a VM is just memory.
 
 pub mod abi;
+pub mod devices;
+pub mod drm;
 pub mod exec;
 pub mod file;
 pub mod fp;
 pub mod frames;
 pub mod fs;
+pub mod input;
 pub mod insn;
 pub mod interp;
 pub mod jit;
