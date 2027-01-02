@@ -726,7 +726,7 @@ impl Kernel {
             return true;
         }
         let start = mono_ns();
-        let mut progress = false;
+        let (mut progress, mut turn) = (false, true);
         // Jumps per turn; a few milliseconds of work at most.
         for _ in 0..64 {
             let g = gen();
@@ -737,13 +737,18 @@ impl Kernel {
             match e {
                 Exit::Ecall => {
                     k.syscalls += 1;
-                    let pc = t.cpu.pc;
+                    let (pc, nr) = (t.cpu.pc, t.cpu.x[17]);
                     // Since now nobody else changes anything.
                     let g = gen();
                     match k.syscall(t) {
                         Ok(v) => {
                             t.cpu.x[10] = v as u64;
                             k.done(t, pc);
+                            // sched_yield, or a poll without result: others may
+                            // need a lock that this one holds most of the time.
+                            if nr == 124 || v == 0 && matches!(nr, 22 | 72 | 73) {
+                                turn = false;
+                            }
                         }
                         Err(Stop::Err(e)) => {
                             t.cpu.x[10] = -(e as i64) as u64;
@@ -811,7 +816,7 @@ impl Kernel {
             }
             progress = true;
             k.deliver_signals(t, false);
-            if t.state == State::Dead || smp().stops(cpu) {
+            if t.state == State::Dead || !turn || smp().stops(cpu) {
                 break;
             }
         }

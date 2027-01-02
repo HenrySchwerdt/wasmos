@@ -683,8 +683,14 @@ impl Kernel {
 
             // --- processes
             90 => {
+                let version = mm.r32(a[0])?;
+                if !matches!(version, 0x1998_0330 | 0x2007_1026 | 0x2008_0522) {
+                    // That is how programs ask for the version.
+                    mm.w32(a[0], 0x2008_0522)?;
+                    return if a[1] == 0 { Ok(0) } else { Err(EINVAL.into()) };
+                }
                 if a[1] != 0 {
-                    mm.write(a[1], &[0xff; 24])?;
+                    mm.write(a[1], &[0xff; 24][..if version == 0x1998_0330 { 12 } else { 24 }])?;
                 }
                 Ok(0)
             }
@@ -782,7 +788,7 @@ impl Kernel {
                 Ok(8)
             }
             124 => {
-                // End the turn by pretending the slice is over.
+                // `step` ends the turn.
                 bump();
                 Ok(0)
             }
