@@ -8,8 +8,10 @@
 
 mod cache;
 mod core;
+mod cpus;
 mod hypervisor;
 mod image;
+mod memory;
 mod module;
 mod net;
 mod scheduler;

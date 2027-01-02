@@ -1,12 +1,15 @@
-//! One virtual machine: an instance of wasmos.wasm with its host functions.
-//! Used by one thread at a time; `core.rs` takes care of that.
+//! One virtual machine: instances of wasmos.wasm with their host functions.
+//! `Vm` is used by one thread at a time; `core.rs` takes care of that. What
+//! several threads use is in `cpus.rs`.
 
+use crate::cpus::Cpus;
 use crate::image::Image;
+use crate::memory;
 use crate::module::Compiler;
 use crate::net::{self, Connect, Socket};
 use crate::snapshot::{Pages, Snapshot, Template};
 use crate::{Error, Result, Spawn, Stats};
-use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use wasmtime::{AsContextMut, Caller, Extern, Global, GlobalType, Instance, Linker, Memory, Module, Mutability, Ref, ResourceLimiter, Store};
@@ -49,12 +52,10 @@ pub fn now_ms() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1e3
 }
 
-struct Limiter {
-    bytes: usize,
-}
+struct Limiter(Arc<Cpus>);
 impl ResourceLimiter for Limiter {
     fn memory_growing(&mut self, _: usize, desired: usize, _: Option<usize>) -> wasmtime::Result<bool> {
-        Ok(desired <= self.bytes)
+        Ok(desired <= self.0.bytes.load(Ordering::Relaxed))
     }
     fn table_growing(&mut self, _: usize, desired: usize, _: Option<usize>) -> wasmtime::Result<bool> {
         Ok(desired <= 1 << 24)
@@ -74,25 +75,20 @@ struct Exports {
 }
 
 struct Env {
-    platform: Platform,
+    vm: Arc<Cpus>,
+    /// Number of this CPU
+    cpu: usize,
     limiter: Limiter,
     exports: Option<Exports>,
-    /// Clock of the guest minus the shared one.
-    offset: f64,
-    sink: Box<dyn Fn(Event) + Send>,
-    pids: BTreeSet<i32>,
-    /// Image chunks that the guest waits for.
-    chunks: Vec<u32>,
-    sockets: HashMap<u32, Socket>,
-    attach: net::Attach,
-    code: usize,
+    /// How many modules of guest code it has linked
+    linked: usize,
 }
 
 struct Functions {
     alloc: TypedFunc<u32, u32>,
     boot: TypedFunc<(u32, u32, u32), i32>,
     spawn: TypedFunc<(u32, u32, u32, u32), i32>,
-    run: TypedFunc<(f64, u32), f64>,
+    run: TypedFunc<(f64, u32, u32), f64>,
     input: TypedFunc<(i32, u32, u32, u32), ()>,
     resize: TypedFunc<(i32, u32, u32), ()>,
     kill: TypedFunc<(i32, u32), ()>,
@@ -108,6 +104,7 @@ struct Functions {
     trim: TypedFunc<u32, ()>,
     jit_enable: TypedFunc<(u32, u32, u32, u32), ()>,
     jit_ready: TypedFunc<(u32, u32, u32), u32>,
+    cpus: TypedFunc<u32, ()>,
 }
 
 pub enum Step {
@@ -117,60 +114,69 @@ pub enum Step {
     Wait,
     /// Wait for an event, at most until then.
     Until(Instant),
+    /// Nothing to do for this CPU, but others are still busy.
+    Others,
 }
 
-pub struct Vm {
+/// An instance of the program. All of a VM have the same memory.
+pub struct Cpu {
     store: Store<Env>,
     memory: Memory,
     f: Functions,
+}
+
+pub struct Vm {
+    cpu: Cpu,
+    shared: Arc<Cpus>,
     /// Readers that were told to wait.
     paused: Vec<net::Ack>,
     /// All programs wait: the time of the next timer.
     pub idle: Option<Option<Instant>>,
 }
 
-fn bytes<'a>(caller: &'a mut Caller<'_, Env>, p: u32, n: u32) -> wasmtime::Result<(&'a mut [u8], &'a mut Env)> {
+fn bytes<'a>(caller: &'a mut Caller<'_, Env>, p: u32, n: u32) -> wasmtime::Result<(&'a mut [u8], &'a Arc<Cpus>)> {
     let memory = caller.data().exports.as_ref().expect("instance is complete").memory;
     let (all, env) = memory.data_and_store_mut(caller);
     let d = all.get_mut(p as usize..p as usize + n as usize).ok_or(wasmtime::Trap::MemoryOutOfBounds)?;
-    Ok((d, env))
+    Ok((d, &env.vm))
 }
 
 pub fn linker(engine: &wasmtime::Engine) -> Result<LinkerPre> {
     let mut l = Linker::<Env>::new(engine);
     l.func_wrap("host", "real_ms", || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1e3))?;
-    l.func_wrap("host", "mono_ms", |c: Caller<Env>| c.data().offset + now_ms())?;
+    l.func_wrap("host", "mono_ms", |c: Caller<Env>| c.data().vm.offset + now_ms())?;
     l.func_wrap("host", "random", |mut c: Caller<Env>, p: u32, n: u32| -> wasmtime::Result<()> {
         getrandom::fill(bytes(&mut c, p, n)?.0).map_err(|e| wasmtime::Error::msg(e.to_string()))
     })?;
     l.func_wrap("host", "output", |mut c: Caller<Env>, pid: i32, stream: u32, p: u32, n: u32| -> wasmtime::Result<()> {
-        let (data, env) = bytes(&mut c, p, n)?;
-        (env.sink)(Event::Output { pid, stream, data });
+        let (data, vm) = bytes(&mut c, p, n)?;
+        (vm.state().sink)(Event::Output { pid, stream, data });
         Ok(())
     })?;
     l.func_wrap("host", "exited", |mut c: Caller<Env>, pid: i32, code: i32| {
-        c.data_mut().pids.remove(&pid);
-        (c.data().sink)(Event::Exit { pid, code });
+        let mut s = c.data_mut().vm.state();
+        s.pids.remove(&pid);
+        (s.sink)(Event::Exit { pid, code });
     })?;
     // The guest is in the middle of something, so this has to wait.
-    l.func_wrap("host", "chunk", |mut c: Caller<Env>, id: u32| c.data_mut().chunks.push(id))?;
+    l.func_wrap("host", "chunk", |c: Caller<Env>, id: u32| c.data().vm.state().chunks.push(id))?;
     l.func_wrap("host", "net_connect", |mut c: Caller<Env>, id: u32, p: u32, n: u32, port: u32| -> wasmtime::Result<()> {
-        let (host, env) = bytes(&mut c, p, n)?;
+        let (host, vm) = bytes(&mut c, p, n)?;
         let host = String::from_utf8_lossy(host).into_owned();
-        let p = &env.platform;
-        let s = Socket::open(&p.runtime, p.connect.clone(), env.attach.clone(), id, host, port as u16);
-        env.sockets.insert(id, s);
+        let p = &vm.platform;
+        let s = Socket::open(&p.runtime, p.connect.clone(), vm.attach.clone(), id, host, port as u16);
+        vm.state().sockets.insert(id, s);
         Ok(())
     })?;
     l.func_wrap("host", "net_send", |mut c: Caller<Env>, id: u32, p: u32, n: u32| -> wasmtime::Result<()> {
-        let (data, env) = bytes(&mut c, p, n)?;
-        if let Some(s) = env.sockets.get(&id) {
+        let (data, vm) = bytes(&mut c, p, n)?;
+        if let Some(s) = vm.state().sockets.get(&id) {
             s.send(data.to_vec());
         }
         Ok(())
     })?;
-    l.func_wrap("host", "net_close", |mut c: Caller<Env>, id: u32, close: u32| {
-        let sockets = &mut c.data_mut().sockets;
+    l.func_wrap("host", "net_close", |c: Caller<Env>, id: u32, close: u32| {
+        let sockets = &mut c.data().vm.state().sockets;
         if close != 0 {
             if let Some(s) = sockets.remove(&id) {
                 s.close();
@@ -180,6 +186,18 @@ pub fn linker(engine: &wasmtime::Engine) -> Result<LinkerPre> {
         }
     })?;
     l.func_wrap("host", "jit", |mut c: Caller<Env>, p: u32, n: u32, size: u32| install(&mut c, p, n, size).is_ok() as u32)?;
+    l.func_wrap("host", "lock", |mut c: Caller<Env>| -> wasmtime::Result<u32> {
+        let (vm, cpu) = (c.data().vm.clone(), c.data().cpu);
+        vm.lock(cpu);
+        catch_up(&mut c)?;
+        Ok(cpu as u32 | (vm.stops(cpu) as u32) << 8)
+    })?;
+    l.func_wrap("host", "unlock", |c: Caller<Env>| c.data().vm.unlock())?;
+    l.func_wrap("host", "wake", |c: Caller<Env>, cpus: u32, stacks: u32| {
+        let vm = &c.data().vm;
+        vm.stacks.store(stacks, Ordering::Relaxed);
+        vm.wake(cpus);
+    })?;
     Ok(LinkerPre(l))
 }
 /// Hides the type of the host state.
@@ -187,15 +205,36 @@ pub struct LinkerPre(Linker<Env>);
 
 /// Compile guest code and link it, which fills in its table entries.
 fn install(c: &mut Caller<Env>, p: u32, n: u32, size: u32) -> wasmtime::Result<()> {
-    let e = c.data().exports.clone().expect("instance is complete");
-    let missing = (size as u64).saturating_sub(e.table.size(&*c));
-    if missing > 0 {
-        e.table.grow(&mut *c, missing.max(256), Ref::Func(None))?;
+    let vm = c.data().vm.clone();
+    let module = vm.platform.compiler.guest(bytes(c, p, n)?.0)?;
+    let mut code = vm.code.lock().unwrap();
+    code.bytes += module.image_range().end as usize - module.image_range().start as usize;
+    code.modules.push((module, size));
+    vm.modules.store(code.modules.len(), Ordering::Release);
+    drop(code);
+    catch_up(c)
+}
+
+/// Learn what the other CPUs did: how large the memory is, and new code.
+fn catch_up(mut c: impl AsContextMut<Data = Env>) -> wasmtime::Result<()> {
+    let mut c = c.as_context_mut();
+    let vm = c.data().vm.clone();
+    let memory = c.data().exports.as_ref().expect("instance is complete").memory;
+    let more = vm.map.get().map_or(0, |m| m.size()).saturating_sub(memory.data_size(&c));
+    if more > 0 {
+        memory.grow(&mut c, more as u64 / 65536)?;
     }
-    let compiler = c.data().platform.compiler.clone();
-    let module = compiler.guest(bytes(c, p, n)?.0)?;
-    link(&mut *c, &e, &module, None)?;
-    c.data_mut().code += module.image_range().end as usize - module.image_range().start as usize;
+    while c.data().linked < vm.modules.load(Ordering::Acquire) {
+        let n = c.data().linked;
+        let (module, size) = vm.code.lock().unwrap().modules[n].clone();
+        let e = c.data().exports.clone().expect("instance is complete");
+        let missing = (size as u64).saturating_sub(e.table.size(&c));
+        if missing > 0 {
+            e.table.grow(&mut c, missing.max(256), Ref::Func(None))?;
+        }
+        link(&mut c, &e, &module, None)?;
+        c.data_mut().linked += 1;
+    }
     Ok(())
 }
 
@@ -214,56 +253,14 @@ fn link(mut c: impl AsContextMut, e: &Exports, module: &Module, base: Option<Glo
     Ok(())
 }
 
-impl Vm {
-    /// Boot an empty Ubuntu.
-    pub fn boot(platform: Platform, memory: u32, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
-        let module = platform.compiler.base()?;
-        let index = platform.image.get("index").map_err(|e| Error::Image(format!("index: {e}")))?;
-        let mut vm = Self::new(platform, &module, 1000.0 - now_ms(), memory, sink, attach)?;
-        let (p, n) = vm.pass(&index)?;
-        if vm.f.boot.call(&mut vm.store, (p, n, memory))? != 0 {
-            return Err(Error::Image("invalid index".into()));
-        }
-        vm.start_jit()?;
-        Ok(vm)
-    }
-
-    /// Continue from a snapshot. For the guest, time has passed.
-    pub fn restore(platform: Platform, snapshot: &Snapshot, memory: u32, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
-        let mut vm = Self::new(platform, &snapshot.template.module, snapshot.offset, memory, sink, attach)?;
-        let missing = (snapshot.size as u64 / 65536).saturating_sub(vm.memory.size(&vm.store));
-        if missing > 0 {
-            vm.memory.grow(&mut vm.store, missing)?;
-        }
-        snapshot.pages.put(vm.memory.data_mut(&mut vm.store))?;
-        vm.store.data_mut().pids = snapshot.pids.iter().copied().collect();
-        // The snapshot refers to compiled code of its own instance.
-        vm.start_jit()?;
-        vm.f.set_memory.call(&mut vm.store, memory)?;
-        for id in &snapshot.sockets {
-            vm.f.net_eof.call(&mut vm.store, *id)?;
-        }
-        Ok(vm)
-    }
-
-    fn new(platform: Platform, module: &Module, offset: f64, memory: u32, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
-        let compiler = platform.compiler.clone();
-        let env = Env {
-            platform,
-            limiter: Limiter { bytes: memory as usize + OVERHEAD },
-            exports: None,
-            offset,
-            sink,
-            pids: BTreeSet::new(),
-            chunks: Vec::new(),
-            sockets: HashMap::new(),
-            attach,
-            code: 0,
-        };
+impl Cpu {
+    fn new(vm: &Arc<Cpus>, cpu: usize) -> wasmtime::Result<Cpu> {
+        let compiler = &vm.platform.compiler;
+        let env = Env { vm: vm.clone(), cpu, limiter: Limiter(vm.clone()), exports: None, linked: 0 };
         let mut store = Store::new(&compiler.engine, env);
         store.limiter(|e| &mut e.limiter);
         let s = &mut store;
-        let x = compiler.linker.0.instantiate(&mut *s, module)?;
+        let x = compiler.linker.0.instantiate(&mut *s, &vm.module)?;
         let f = Functions {
             alloc: func(&x, s, "alloc")?,
             boot: func(&x, s, "boot")?,
@@ -284,35 +281,47 @@ impl Vm {
             trim: func(&x, s, "trim")?,
             jit_enable: func(&x, s, "jit_enable")?,
             jit_ready: func(&x, s, "jit_ready")?,
+            cpus: func(&x, s, "cpus")?,
         };
-        let export = |s: &mut Store<Env>, name: &str| x.get_export(s, name).ok_or_else(|| Error::Vm(format!("no export {name}")));
-        let memory = export(s, "memory")?.into_memory().ok_or_else(|| Error::Vm("no memory".into()))?;
-        let table = export(s, "__indirect_function_table")?.into_table().ok_or_else(|| Error::Vm("no table".into()))?;
+        let export = |s: &mut Store<Env>, name: &str| x.get_export(s, name).ok_or_else(|| wasmtime::Error::msg(format!("no export {name}")));
+        let missing = |what: &str| wasmtime::Error::msg(format!("no {what}"));
+        let memory = export(s, "memory")?.into_memory().ok_or_else(|| missing("memory"))?;
+        let table = export(s, "__indirect_function_table")?.into_table().ok_or_else(|| missing("table"))?;
         let slow = export(s, "jit_slow")?;
+        if cpu > 0 {
+            // The guest has a list of the upper ends of the stacks.
+            let at = vm.stacks.load(Ordering::Relaxed) as usize + (cpu - 1) * 4;
+            let mut top = [0; 4];
+            memory.read(&*s, at, &mut top)?;
+            let stack = export(s, "__stack_pointer")?.into_global().ok_or_else(|| missing("stack"))?;
+            stack.set(&mut *s, Val::I32(i32::from_le_bytes(top)))?;
+        }
         store.data_mut().exports = Some(Exports { memory, table, slow });
-        Ok(Vm { store, memory, f, paused: Vec::new(), idle: None })
+        Ok(Cpu { store, memory, f })
     }
 
-    fn start_jit(&mut self) -> Result<()> {
+    /// Another CPU for a VM that runs already. It must have the lock.
+    pub fn join(vm: &Arc<Cpus>, cpu: usize) -> Result<Cpu> {
+        let mut c = memory::join(vm.map.get().expect("the first CPU is complete"), || Self::new(vm, cpu))?;
+        let base = vm.code.lock().unwrap().base;
+        c.link_ready(base)?;
+        catch_up(&mut c.store)?;
+        Ok(c)
+    }
+
+    /// Link what was compiled in advance, at `base` of the table. Returns its
+    /// size.
+    fn link_ready(&mut self, base: u32) -> Result<u32> {
         let env = self.store.data();
-        let (threshold, c) = (env.platform.jit, env.platform.compiler.clone());
+        let c = env.vm.platform.compiler.clone();
         let e = env.exports.clone().expect("instance is complete");
-        let base = e.table.size(&self.store) as u32;
         if let Some(r) = c.ready() {
-            e.table.grow(&mut self.store, r.regions as u64, Ref::Func(None))?;
+            let missing = base as u64 + r.regions as u64 - e.table.size(&self.store);
+            e.table.grow(&mut self.store, missing, Ref::Func(None))?;
             let start = Global::new(&mut self.store, GlobalType::new(ValType::I32, Mutability::Const), Val::I32(base as i32))?;
             link(&mut self.store, &e, &r.module, Some(start))?;
         }
-        let size = e.table.size(&self.store) as u32;
-        let (tail, fma) = (1, c.fma as u32);
-        self.f.jit_enable.call(&mut self.store, (threshold, tail, fma, size))?;
-        if let Some(r) = c.ready() {
-            let (p, n) = self.pass(&r.list)?;
-            if self.f.jit_ready.call(&mut self.store, (p, n, base))? == 0 {
-                return Err(Error::Invalid("the code was made by another version".into()));
-            }
-        }
-        Ok(())
+        Ok(e.table.size(&self.store) as u32)
     }
 
     /// Copy data into the VM. The next call frees it there.
@@ -325,27 +334,139 @@ impl Vm {
 
     /// Supply image chunks. Returns false if there was nothing to do.
     fn load_chunks(&mut self) -> Result<bool> {
-        let chunks = std::mem::take(&mut self.store.data_mut().chunks);
+        let vm = self.store.data().vm.clone();
+        let chunks = std::mem::take(&mut vm.state().chunks);
         for id in &chunks {
-            let image = self.store.data().platform.image.clone();
-            let d = image.get(&id.to_string()).map_err(|e| Error::Image(format!("chunk {id}: {e}")))?;
+            let d = vm.platform.image.get(&id.to_string()).map_err(|e| Error::Image(format!("chunk {id}: {e}")))?;
             let (p, n) = self.pass(&d)?;
             self.f.chunk_ready.call(&mut self.store, (*id, p, n))?;
         }
         Ok(!chunks.is_empty())
     }
 
+    /// Run one slice after others may have had the lock.
+    pub fn resume(&mut self) -> Result<Step> {
+        catch_up(&mut self.store)?;
+        self.step()
+    }
+
     /// Run one slice.
-    pub fn step(&mut self) -> Result<Step> {
+    fn step(&mut self) -> Result<Step> {
         self.load_chunks()?;
-        let r = self.f.run.call(&mut self.store, (SLICE, u32::MAX))?;
-        for ack in self.paused.drain(..) {
-            let _ = ack.send(());
-        }
+        let (vm, cpu) = (self.store.data().vm.clone(), self.store.data().cpu);
+        let others = vm.others(cpu) as u32;
+        let r = self.f.run.call(&mut self.store, (SLICE, u32::MAX, cpu as u32 | others << 8))?;
         if self.load_chunks()? || r == -1.0 {
             return Ok(Step::Again);
         }
         Ok(if r < 0.0 { Step::Wait } else { Step::Until(Instant::now() + Duration::from_secs_f64(r.min(1e12) / 1e3)) })
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if !self.shared.holds(0) {
+            self.shared.lock(0);
+        }
+        self.shared.stop();
+        self.shared.unlock();
+    }
+}
+
+impl Vm {
+    /// Boot an empty Ubuntu.
+    pub fn boot(platform: Platform, memory: u32, cpus: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
+        let module = platform.compiler.base()?;
+        let index = platform.image.get("index").map_err(|e| Error::Image(format!("index: {e}")))?;
+        let mut vm = Self::new(platform, &module, 1000.0 - now_ms(), memory, cpus, sink, attach)?;
+        let (p, n) = vm.pass(&index)?;
+        if vm.cpu.f.boot.call(&mut vm.cpu.store, (p, n, memory))? != 0 {
+            return Err(Error::Image("invalid index".into()));
+        }
+        vm.start_jit()?;
+        vm.cpu.f.cpus.call(&mut vm.cpu.store, cpus as u32)?;
+        Ok(vm)
+    }
+
+    /// Continue from a snapshot. For the guest, time has passed.
+    pub fn restore(platform: Platform, snapshot: &Snapshot, memory: u32, cpus: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
+        let mut vm = Self::new(platform, &snapshot.template.module, snapshot.offset, memory, cpus, sink, attach)?;
+        let missing = (snapshot.size as u64 / 65536).saturating_sub(vm.cpu.memory.size(&vm.cpu.store));
+        if missing > 0 {
+            vm.cpu.memory.grow(&mut vm.cpu.store, missing)?;
+        }
+        snapshot.pages.put(vm.cpu.memory.data_mut(&mut vm.cpu.store))?;
+        vm.shared.state().pids = snapshot.pids.iter().copied().collect();
+        // The snapshot refers to compiled code of its own instance.
+        vm.start_jit()?;
+        vm.cpu.f.set_memory.call(&mut vm.cpu.store, memory)?;
+        for id in &snapshot.sockets {
+            vm.cpu.f.net_eof.call(&mut vm.cpu.store, *id)?;
+        }
+        vm.cpu.f.cpus.call(&mut vm.cpu.store, cpus as u32)?;
+        Ok(vm)
+    }
+
+    fn new(platform: Platform, module: &Module, offset: f64, memory: u32, cpus: usize, sink: Box<dyn Fn(Event) + Send>, attach: net::Attach) -> Result<Vm> {
+        let shared = Cpus::new(platform, module.clone(), offset, memory as usize + OVERHEAD, sink, attach);
+        let (cpu, map) = memory::create(|| Cpu::new(&shared, 0))?;
+        // Without, all CPUs would have to copy the memory.
+        shared.set_count(if map.has_image() { cpus } else { 1 });
+        let _ = shared.map.set(map);
+        Ok(Vm { cpu, shared, paused: Vec::new(), idle: None })
+    }
+
+    /// The others have to be away.
+    fn start_jit(&mut self) -> Result<()> {
+        let (threshold, c) = (self.shared.platform.jit, self.shared.platform.compiler.clone());
+        let table = self.cpu.store.data().exports.as_ref().expect("instance is complete").table;
+        let base = table.size(&self.cpu.store) as u32;
+        {
+            let mut code = self.shared.code.lock().unwrap();
+            (code.base, code.modules) = (base, Vec::new());
+        }
+        self.shared.modules.store(0, Ordering::Release);
+        self.cpu.store.data_mut().linked = 0;
+        let size = self.cpu.link_ready(base)?;
+        let (tail, fma) = (1, c.fma as u32);
+        self.cpu.f.jit_enable.call(&mut self.cpu.store, (threshold, tail, fma, size))?;
+        if let Some(r) = c.ready() {
+            let (p, n) = self.pass(&r.list)?;
+            if self.cpu.f.jit_ready.call(&mut self.cpu.store, (p, n, base))? == 0 {
+                return Err(Error::Invalid("the code was made by another version".into()));
+            }
+        }
+        self.shared.go_on();
+        Ok(())
+    }
+
+    fn pass(&mut self, data: &[u8]) -> Result<(u32, u32)> {
+        self.cpu.pass(data)
+    }
+
+    /// Before anything else is done with the VM: other CPUs have to wait.
+    pub fn enter(&mut self) -> Result<()> {
+        self.shared.lock(0);
+        self.shared.check()?;
+        self.shared.first(true);
+        Ok(catch_up(&mut self.cpu.store)?)
+    }
+    pub fn leave(&mut self) {
+        self.shared.unlock();
+    }
+
+    /// Run one slice.
+    pub fn step(&mut self) -> Result<Step> {
+        let r = self.cpu.step()?;
+        for ack in self.paused.drain(..) {
+            let _ = ack.send(());
+        }
+        if matches!(r, Step::Again) {
+            return Ok(r);
+        }
+        self.shared.first(false);
+        // Another one is still busy, and will tell when it is done.
+        Ok(if self.shared.others(0) { Step::Others } else { r })
     }
 
     // --- programs ---
@@ -366,32 +487,32 @@ impl Vm {
         }
         let (rows, cols) = options.tty.unwrap_or((0, 0));
         let (p, n) = self.pass(&d)?;
-        let pid = self.f.spawn.call(&mut self.store, (p, n, rows as u32, cols as u32))?;
+        let pid = self.cpu.f.spawn.call(&mut self.cpu.store, (p, n, rows as u32, cols as u32))?;
         if pid < 0 {
             return Err(Error::Errno(format!("cannot start {}", argv.first().map_or("", |a| a)), -pid));
         }
-        self.store.data_mut().pids.insert(pid);
+        self.shared.state().pids.insert(pid);
         Ok(pid)
     }
     pub fn runs(&self, pid: i32) -> bool {
-        self.store.data().pids.contains(&pid)
+        self.shared.state().pids.contains(&pid)
     }
     pub fn input(&mut self, pid: i32, data: &[u8], eof: bool) -> Result<()> {
         let (p, n) = self.pass(data)?;
-        Ok(self.f.input.call(&mut self.store, (pid, p, n, eof as u32))?)
+        Ok(self.cpu.f.input.call(&mut self.cpu.store, (pid, p, n, eof as u32))?)
     }
     pub fn resize(&mut self, pid: i32, rows: u16, cols: u16) -> Result<()> {
-        Ok(self.f.resize.call(&mut self.store, (pid, rows as u32, cols as u32))?)
+        Ok(self.cpu.f.resize.call(&mut self.cpu.store, (pid, rows as u32, cols as u32))?)
     }
     pub fn kill(&mut self, pid: i32, signal: u32) -> Result<()> {
-        Ok(self.f.kill.call(&mut self.store, (pid, signal))?)
+        Ok(self.cpu.f.kill.call(&mut self.cpu.store, (pid, signal))?)
     }
 
     // --- files ---
 
     pub fn write_file(&mut self, path: &str, data: &[u8], mode: u32) -> Result<()> {
         let (p, n) = self.pass(&[path.as_bytes(), data].concat())?;
-        match self.f.put_file.call(&mut self.store, (p, n, path.len() as u32, mode))? {
+        match self.cpu.f.put_file.call(&mut self.cpu.store, (p, n, path.len() as u32, mode))? {
             0 => Err(Error::Invalid(format!("cannot write {path}"))),
             _ => Ok(()),
         }
@@ -399,14 +520,14 @@ impl Vm {
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         loop {
             let (p, n) = self.pass(path.as_bytes())?;
-            let n = self.f.get_file.call(&mut self.store, (p, n))?;
+            let n = self.cpu.f.get_file.call(&mut self.cpu.store, (p, n))?;
             if n >= 0 {
-                let p = self.f.out_ptr.call(&mut self.store, ())? as usize;
-                let all = self.memory.data(&self.store);
+                let p = self.cpu.f.out_ptr.call(&mut self.cpu.store, ())? as usize;
+                let all = self.cpu.memory.data(&self.cpu.store);
                 return Ok(all.get(p..p + n as usize).ok_or_else(|| Error::Vm("bad pointer".into()))?.to_vec());
             }
             // EAGAIN: a part of the image is needed first.
-            if n != -11 || !self.load_chunks()? {
+            if n != -11 || !self.cpu.load_chunks()? {
                 return Err(Error::Errno(format!("cannot read {path}"), -n));
             }
         }
@@ -415,16 +536,16 @@ impl Vm {
     // --- network ---
 
     pub fn net_connected(&mut self, id: u32, ok: bool) -> Result<()> {
-        if self.store.data().sockets.contains_key(&id) {
-            self.f.net_connected.call(&mut self.store, (id, ok as u32))?;
+        if self.shared.state().sockets.contains_key(&id) {
+            self.cpu.f.net_connected.call(&mut self.cpu.store, (id, ok as u32))?;
         }
         Ok(())
     }
     /// `ack` is answered when the guest wants more.
     pub fn net_data(&mut self, id: u32, data: &[u8], ack: net::Ack) -> Result<()> {
-        if self.store.data().sockets.contains_key(&id) {
+        if self.shared.state().sockets.contains_key(&id) {
             let (p, n) = self.pass(data)?;
-            if self.f.net_data.call(&mut self.store, (id, p, n))? > UNREAD {
+            if self.cpu.f.net_data.call(&mut self.cpu.store, (id, p, n))? > UNREAD {
                 self.paused.push(ack);
                 return Ok(());
             }
@@ -433,68 +554,81 @@ impl Vm {
         Ok(())
     }
     pub fn net_eof(&mut self, id: u32) -> Result<()> {
-        if self.store.data().sockets.contains_key(&id) {
-            self.f.net_eof.call(&mut self.store, id)?;
+        if self.shared.state().sockets.contains_key(&id) {
+            self.cpu.f.net_eof.call(&mut self.cpu.store, id)?;
         }
         Ok(())
     }
     pub fn sockets(&self) -> usize {
-        self.store.data().sockets.len()
+        self.shared.state().sockets.len()
     }
 
     // --- the whole machine ---
 
     pub fn set_memory(&mut self, bytes: u32) -> Result<()> {
-        self.store.data_mut().limiter.bytes = bytes as usize + OVERHEAD;
-        Ok(self.f.set_memory.call(&mut self.store, bytes)?)
+        self.shared.bytes.store(bytes as usize + OVERHEAD, Ordering::Relaxed);
+        Ok(self.cpu.f.set_memory.call(&mut self.cpu.store, bytes)?)
+    }
+
+    pub fn set_cpus(&mut self, n: usize) -> Result<()> {
+        if self.shared.map.get().is_some_and(|m| m.has_image()) {
+            self.shared.set_count(n);
+            self.cpu.f.cpus.call(&mut self.cpu.store, n as u32)?;
+        }
+        Ok(())
     }
 
     /// Put memory in order for a copy of it.
     fn settle(&mut self, trim: u32) -> Result<()> {
+        // They would not know that compiled code goes away.
+        self.shared.stop();
+        // Until they left, they may have made the memory larger.
+        catch_up(&mut self.cpu.store)?;
         // A chunk in flight would never arrive in the copy.
-        self.load_chunks()?;
+        self.cpu.load_chunks()?;
         // Puts back the code that compiled code had replaced.
-        self.f.jit_enable.call(&mut self.store, (0, 0, 0, 0))?;
-        Ok(self.f.trim.call(&mut self.store, trim)?)
+        self.cpu.f.jit_enable.call(&mut self.cpu.store, (0, 0, 0, 0))?;
+        Ok(self.cpu.f.trim.call(&mut self.cpu.store, trim)?)
     }
 
     /// Copy the state of the VM: what differs from its template. Running
     /// programs are part of it; connections are not and look closed later.
     pub fn snapshot(&mut self, template: &Arc<Template>) -> Result<Snapshot> {
         self.settle(0)?;
-        let env = self.store.data();
+        let state = self.shared.state();
         let snapshot = Snapshot {
             template: template.clone(),
-            size: self.memory.data_size(&self.store),
-            pages: Pages::take(self.memory.data(&self.store), template),
-            offset: env.offset,
-            pids: env.pids.iter().copied().collect(),
-            sockets: env.sockets.keys().copied().collect(),
+            size: self.cpu.memory.data_size(&self.cpu.store),
+            pages: Pages::take(self.cpu.memory.data(&self.cpu.store), template),
+            offset: self.shared.offset,
+            pids: state.pids.iter().copied().collect(),
+            sockets: state.sockets.keys().copied().collect(),
         };
+        drop(state);
         self.start_jit()?;
         Ok(snapshot)
     }
 
     pub fn template(mut self) -> Result<Template> {
         self.settle(1)?;
-        let env = self.store.data();
-        let all = self.memory.data(&self.store);
-        Template::new(&env.platform.compiler, all, env.offset + now_ms(), env.pids.iter().copied().collect())
+        let (vm, all) = (&self.shared, self.cpu.memory.data(&self.cpu.store));
+        let pids = vm.state().pids.iter().copied().collect();
+        Template::new(&vm.platform.compiler, all, vm.offset + now_ms(), pids)
     }
 
     /// Bytes of host memory that only this VM uses.
     pub fn resident(&self) -> usize {
-        crate::snapshot::private_bytes(self.memory.data(&self.store)) + self.store.data().code
+        crate::snapshot::private_bytes(self.cpu.memory.data(&self.cpu.store)) + self.shared.code.lock().unwrap().bytes
     }
 
     pub fn stats(&mut self) -> Result<Stats> {
-        let mut s = |n| self.f.stat.call(&mut self.store, n);
+        let mut s = |n| self.cpu.f.stat.call(&mut self.cpu.store, n);
         let (syscalls, processes, memory) = (s(0)? as u64, s(2)? as u32, s(6)? as usize * 4096);
         let (regions, modules, oom_kills) = (s(4)? as u32, s(5)? as u32, s(7)? as u32);
         Ok(Stats { syscalls, processes, memory, regions, modules, oom_kills, sockets: self.sockets() })
     }
 }
 
-fn func<P: WasmParams, R: WasmResults>(x: &Instance, s: &mut Store<Env>, name: &str) -> Result<TypedFunc<P, R>> {
-    Ok(x.get_typed_func(s, name)?)
+fn func<P: WasmParams, R: WasmResults>(x: &Instance, s: &mut Store<Env>, name: &str) -> wasmtime::Result<TypedFunc<P, R>> {
+    x.get_typed_func(s, name)
 }

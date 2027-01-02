@@ -231,6 +231,8 @@ export class VM {
         }
       },
     };
+    // For several CPUs, which only crates/hypervisor has.
+    Object.assign(host, { lock: () => 0, unlock() {}, wake() {} });
     this.x = new WebAssembly.Instance(this.options.module, { host }).exports;
   }
 

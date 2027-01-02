@@ -175,7 +175,7 @@ async fn memory_limit() {
     assert_eq!(exec(vm.clone(), "echo ok").await.1, "ok\n");
     vm.set_limits(Limits { memory: 128 * MB, ..Limits::default() }).await.unwrap();
     assert_eq!(exec(vm.clone(), "head -c 80M /dev/zero > f; echo $?").await.1, "0\n");
-    assert!(vm.set_limits(Limits { cpus: 2.0, ..Limits::default() }).await.is_err());
+    assert!(vm.set_limits(Limits { cpus: 17.0, ..Limits::default() }).await.is_err());
     hv.close().await;
 }
 
@@ -448,4 +448,108 @@ async fn a_vm_moves_to_another_hypervisor() {
     sleep(Duration::from_millis(1200)).await;
     assert_eq!(exec(vm, "cat late").await.1, "late\n");
     b.close().await;
+}
+
+/// Work of different kinds; each line of the output is the same every time.
+const WORK: &str = r#"for k in $(seq 5); do (
+    i=0; while ((i < 10000)); do ((i++)); done; echo $i
+    seq 1 6000 | sort -rn | awk '{s += $1 % 977} END {print s}'
+    for i in $(seq 8); do echo $i | tr 1 2 | head -1; done | md5sum
+    head -c 500000 /usr/bin/bash | gzip -5 | gzip -dc | sha256sum
+    perl -e 'my %h; $h{$_ % 1000} .= chr(65 + $_ % 26) for 1..15000; print length($h{7}), "\n"'
+) > out$k & done; wait; cat out? | sort | uniq -c"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_run_on_several_cpus() {
+    let _l = alone().await;
+    let hv = start(4, 60000).await;
+    let four = Limits { cpus: 4.0, ..Limits::default() };
+    let (one, vm) = (new(&hv), create(&hv, "four", four));
+    assert_eq!(exec(vm.clone(), "nproc; cat /sys/devices/system/cpu/online").await.1, "4\n0-3\n");
+    let result = exec(one.clone(), WORK).await;
+    assert_eq!(result.1.lines().count(), 5, "{}", result.1);
+    for _ in 0..2 {
+        assert_eq!(exec(vm.clone(), WORK).await, result);
+    }
+    // It goes on while the VM is copied, sleeps, and changes.
+    let work = tokio::spawn(exec(vm.clone(), format!("rm out?; {WORK}; touch done")));
+    let mut copies = Vec::new();
+    for i in 0..4 {
+        sleep(Duration::from_millis(40)).await;
+        copies.push(vm.clone_as(&format!("copy{i}")).await.unwrap());
+        vm.set_limits(Limits { cpus: [1.0, 3.0, 2.0][i % 3], ..four }).await.unwrap();
+        vm.sleep().await.unwrap();
+        // Any call wakes it up.
+        assert_eq!(exec(vm.clone(), "echo $((6 * 7))").await.1, "42\n");
+    }
+    assert_eq!(work.await.unwrap(), result);
+    for c in &copies {
+        let read = "while [ ! -e done ]; do sleep 0.1; done; cat out? | sort | uniq -c";
+        assert_eq!(exec(c.clone(), read).await, result);
+        c.remove().await;
+    }
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cpus_of_a_vm_share_its_limits() {
+    let _l = alone().await;
+    let hv = start(2, 60000).await;
+    let d = Limits::default();
+    let used = |vms: &[Vm]| vms.iter().map(|v| v.info().cpu.as_secs_f64()).collect::<Vec<_>>();
+    // Two programs on two CPUs, then the same with a limit, and next to another VM.
+    let vm = create(&hv, "", Limits { cpus: 2.0, ..d });
+    for _ in 0..4 {
+        vm.spawn(SPIN, Spawn::default()).await.unwrap();
+    }
+    let vms = [vm.clone(), new(&hv)];
+    let during = async |ms| {
+        sleep(Duration::from_millis(300)).await;
+        let before = used(&vms);
+        sleep(Duration::from_millis(ms)).await;
+        used(&vms).iter().zip(before).map(|(a, b)| (a - b) * 1e3 / ms as f64).collect::<Vec<_>>()
+    };
+    let load = during(1000).await;
+    assert!(load[0] > 1.6, "{load:?}");
+    vm.set_limits(Limits { cpus: 1.5, ..d }).await.unwrap();
+    let load = during(2000).await;
+    assert!((1.2..1.7).contains(&load[0]), "{load:?}");
+    vm.set_limits(Limits { cpus: 2.0, ..d }).await.unwrap();
+    vms[1].spawn(SPIN, Spawn::default()).await.unwrap();
+    let load = during(2000).await;
+    assert!(load[1] > 0.75, "{load:?}");
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn several_cpus_run_out_of_memory() {
+    let _l = alone().await;
+    let hv = start(4, 60000).await;
+    let vm = create(&hv, "", Limits { memory: 96 * MB, cpus: 4.0, ..Limits::default() });
+    for _ in 0..3 {
+        let r = vm.exec("for i in 1 2 3 4 5 6; do (x=$(head -c 60M /dev/zero | tr '\\0' a); echo ${#x}) & done; wait; echo end").await.unwrap();
+        assert!(r.text().ends_with("end\n"), "{r:?}");
+        assert_eq!(exec(vm.clone(), "seq 100 | sort -n | tail -1").await, (0, "100\n".into()));
+    }
+    hv.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vm_is_copied_while_its_memory_grows() {
+    let _l = alone().await;
+    let hv = start(4, 60000).await;
+    let vm = create(&hv, "", Limits { cpus: 4.0, ..Limits::default() });
+    let grow = "for k in 1 2 3 4; do perl -e 'my $s = 0; for my $n (1..12) { my @a = (1..$n * 9000); $s += $a[-1] } print \"$s\\n\"' & done; wait";
+    for i in 0..3 {
+        let work = tokio::spawn(exec(vm.clone(), grow));
+        for k in 0..5 {
+            sleep(Duration::from_millis(25)).await;
+            let copy = vm.clone_as(&format!("copy{i}-{k}")).await.unwrap();
+            assert_eq!(exec(copy.clone(), "echo ok").await.1, "ok\n");
+            copy.remove().await;
+        }
+        assert_eq!(work.await.unwrap(), (0, "702000\n".repeat(4)));
+        vm.sleep().await.unwrap();
+    }
+    hv.close().await;
 }

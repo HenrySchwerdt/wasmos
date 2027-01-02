@@ -65,6 +65,7 @@ impl Compiler {
             // Enough for any size, so that it never moves.
             .memory_reservation(4 << 30)
             .memory_may_move(false)
+            .with_host_memory(Arc::new(crate::memory::Creator))
             .max_wasm_stack(1 << 20)
             // Each batch of guest code would have to be registered.
             .native_unwind_info(false)

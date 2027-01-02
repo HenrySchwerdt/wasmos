@@ -1,13 +1,16 @@
 //! Physical memory: a pool of reference-counted 4 KiB frames.
 //!
-//! The whole VM is single threaded, so the pool is one global. Each frame can
+//! The pool is one global, which the lock in `smp` protects. Each frame can
 //! carry a table of decoded instructions. Since it hangs off the *physical*
 //! frame, all processes that map the same library share the decoded code.
 
 use crate::insn::CodePage;
+use crate::smp::smp;
 
 pub const PAGE: usize = 4096;
 const CHUNK: usize = 256;
+/// All that fits into 4 GB
+const MAX_CHUNKS: usize = (1 << 20) / CHUNK;
 
 pub type FrameId = u32;
 /// Frame 0 is the shared, always-zero frame.
@@ -22,9 +25,11 @@ pub struct Pool {
     chunks: Vec<*mut u8>,
     meta: Vec<Meta>,
     free: Vec<FrameId>,
-    /// Dropped code tables. The interpreter may still run from one, so they
-    /// are only freed when it is entered again.
-    pub dead_code: Vec<Box<CodePage>>,
+    /// Dropped code tables, with a stamp of `Smp::retire`. Programs may still
+    /// run from one.
+    dead_code: Vec<(u64, Box<CodePage>)>,
+    /// Goes up when address spaces have to forget all translations.
+    pub flushes: u32,
     /// Memory that is not in frames, in units of frames.
     pub extra: usize,
     /// Frames that the VM may use in total.
@@ -33,11 +38,11 @@ pub struct Pool {
     pub oom: bool,
 }
 
-static mut POOL: Pool = Pool { chunks: Vec::new(), meta: Vec::new(), free: Vec::new(), dead_code: Vec::new(), extra: 0, limit: usize::MAX, oom: false };
+static mut POOL: Pool = Pool { chunks: Vec::new(), meta: Vec::new(), free: Vec::new(), dead_code: Vec::new(), flushes: 0, extra: 0, limit: usize::MAX, oom: false };
 
 #[inline(always)]
 pub fn pool() -> &'static mut Pool {
-    // SAFETY: the VM never runs on more than one thread.
+    // SAFETY: only used with the lock.
     unsafe { &mut *core::ptr::addr_of_mut!(POOL) }
 }
 
@@ -122,15 +127,30 @@ impl Pool {
     pub fn drop_code(&mut self, id: FrameId) -> bool {
         match self.meta[id as usize].code.take() {
             Some(c) => {
-                self.dead_code.push(c);
+                self.dead_code.push((smp().retire(), c));
                 true
             }
             None => false,
         }
     }
 
+    /// Frames' worth of memory that is free once all others have come back
+    pub fn coming(&self) -> usize {
+        self.dead_code.len() * (size_of::<CodePage>() / PAGE)
+    }
+
+    /// Free what nobody can use any more.
+    pub fn reap(&mut self) {
+        if !self.dead_code.is_empty() {
+            let safe = smp().safe();
+            self.dead_code.retain(|(stamp, _)| *stamp >= safe);
+        }
+    }
+
     pub fn init(&mut self) {
         if self.chunks.is_empty() {
+            // Programs look there without the lock, so it must never move.
+            self.chunks.reserve(MAX_CHUNKS);
             self.grow();
         }
     }
@@ -145,10 +165,12 @@ impl Pool {
                     // Zeros take no space in a snapshot.
                     c.slots.fill(crate::insn::UNDECODED);
                 }
-                m.code = None;
+                if let Some(c) = m.code.take() {
+                    self.dead_code.push((smp().retire(), c));
+                }
             }
         }
-        self.dead_code.clear();
+        self.reap();
     }
 
     pub fn pin_code(&mut self) {

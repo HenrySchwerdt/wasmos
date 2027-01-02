@@ -20,13 +20,14 @@
 use crate::frames::{pool, PAGE};
 use crate::insn::{decode, CodePage, Insn, Op, SLOTS};
 use crate::interp::Cpu;
-use crate::mm::{decode_slot, CTlbEntry, Mm, TlbEntry, Trap, CTLB_MASK, TLB_MASK};
+use crate::mm::{decode_slot, CTlbEntry, Mm, TlbEntry, CTLB_MASK, TLB_MASK};
+use crate::smp::smp;
 use crate::{fp, vector};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{offset_of, size_of};
 
 /// Increase it when regions change in a way that `abi` does not notice.
-const VERSION: usize = 2;
+const VERSION: usize = 3;
 /// Instructions per region.
 const MAX_INSNS: usize = 300;
 const MAX_PAGES: usize = 12;
@@ -85,7 +86,10 @@ pub struct Jit {
     next_page: u64,
     next_index: u32,
     free: Vec<u32>,
-    trap: Option<Trap>,
+    /// Given up, but others may still jump there: stamp of `Smp::retire`, index
+    late: Vec<(u64, u32)>,
+    /// Linked by this CPU, but not by all yet: number of the module, region
+    pending: Vec<(u32, Queued)>,
     pub regions: u32,
     pub modules: u32,
     /// Keep the code of all regions for `export`.
@@ -99,14 +103,6 @@ pub struct Jit {
     epoch: u32,
 }
 
-static mut FLAG: u32 = 0;
-/// Memory that a region had no translation for: address, and its size * 2 + 1
-/// if it will be written, or 0.
-static mut WANTED: (u64, u64) = (0, 0);
-/// Page boundary inside the last range that had no single translation, or 0.
-static mut MISS: u64 = 0;
-/// Entry of the region that returned to the interpreter last.
-static mut LAST: u64 = 0;
 /// Turns in a page before its code from elsewhere is replaced
 const SAMPLES: u32 = 20;
 static mut JIT: Jit = Jit {
@@ -122,7 +118,8 @@ static mut JIT: Jit = Jit {
     next_page: 1,
     next_index: 0,
     free: Vec::new(),
-    trap: None,
+    late: Vec::new(),
+    pending: Vec::new(),
     regions: 0,
     modules: 0,
     record: false,
@@ -134,7 +131,7 @@ static mut JIT: Jit = Jit {
 
 #[inline(always)]
 pub fn jit() -> &'static mut Jit {
-    // SAFETY: the VM never runs on more than one thread.
+    // SAFETY: used with the lock, except for counters and hints.
     unsafe { &mut *core::ptr::addr_of_mut!(JIT) }
 }
 
@@ -188,7 +185,8 @@ fn abi() -> u64 {
         offset_of!(Cpu, x),
         offset_of!(Cpu, f),
         offset_of!(CodePage, hash),
-        core::ptr::addr_of!(LAST) as usize,
+        offset_of!(Cpu, last),
+        offset_of!(Cpu, wanted),
         Op::Jit as usize,
         Op::Fp as usize,
         Op::VArith as usize,
@@ -214,12 +212,14 @@ impl Jit {
             let p = unsafe { &mut *p };
             for (s, (insn, f)) in std::mem::take(&mut p.jit.entries) {
                 if f != NO_FUNC {
-                    p.slots[s as usize] = insn;
+                    p.slots[s as usize].put(insn);
                 }
             }
             p.jit.id = 0;
         }
         self.queue.clear();
+        self.pending.clear();
+        self.late.clear();
         self.free.clear();
         // Zeros do not end up in snapshots.
         self.ready.fill((0, 0));
@@ -234,8 +234,13 @@ impl Jit {
 
     fn release(&mut self, index: u32) {
         let ready = index >= self.ready_base && index - self.ready_base < self.ready.len() as u32;
-        if index != NO_FUNC && !ready {
+        if index == NO_FUNC || ready {
+            return;
+        }
+        if smp().safe() == u64::MAX {
             self.free.push(index);
+        } else {
+            self.late.push((smp().retire(), index));
         }
     }
 
@@ -280,7 +285,7 @@ impl Jit {
             }
             let index = self.ready_base + i as u32;
             page.jit.entries.insert(*slot, (page.slots[*slot as usize], index));
-            page.slots[*slot as usize] = Insn { op: Op::Jit, rd: 0, rs1: 0, rs2: 0, imm: index as i32 };
+            page.slots[*slot as usize].put(Insn { op: Op::Jit, rd: 0, rs1: 0, rs2: 0, imm: index as i32 });
         }
         if !page.jit.entries.is_empty() {
             self.id(page);
@@ -305,7 +310,7 @@ impl Jit {
         page.jit.entries.retain(|slot, (insn, index)| {
             let keep = !ready.contains(index);
             if !keep {
-                slots[*slot as usize] = *insn;
+                slots[*slot as usize].put(*insn);
             }
             keep
         });
@@ -336,17 +341,17 @@ impl Jit {
 
     /// Count an arrival at a jump target.
     #[inline(always)]
-    pub fn touch(&mut self, mm: &mut Mm, pva: u64, base: *const Insn, ip: *const Insn) {
+    pub fn touch(&mut self, ip: *const Insn) -> bool {
         let h = &mut self.heat[(ip as usize >> 3) & (HEAT - 1)];
-        *h += 1;
-        if *h >= self.threshold {
+        // Several CPUs count without the lock, so some may get lost.
+        *h = h.wrapping_add(1);
+        let hot = *h >= self.threshold;
+        if hot {
             *h = 0;
-            self.request(mm, pva, base, ip);
         }
+        hot
     }
 
-    #[cold]
-    #[inline(never)]
     fn request(&mut self, mm: &mut Mm, pva: u64, base: *const Insn, ip: *const Insn) {
         let slot = (ip as usize - base as usize) / 8;
         if slot >= SLOTS {
@@ -384,6 +389,16 @@ impl Jit {
     /// Called before guest code runs. Modules cost the host memory, so a few regions
     /// wait for others.
     pub fn tick(&mut self) {
+        if !self.late.is_empty() {
+            let (safe, free) = (smp().safe(), &mut self.free);
+            self.late.retain(|(stamp, index)| {
+                let keep = *stamp >= safe;
+                if !keep {
+                    free.push(*index);
+                }
+                keep
+            });
+        }
         if self.queue.is_empty() {
             return;
         }
@@ -419,11 +434,28 @@ impl Jit {
             return;
         }
         self.modules += 1;
-        for q in q {
+        smp().has_linked(self.modules);
+        self.pending.extend(q.into_iter().map(|q| (self.modules, q)));
+        self.publish();
+    }
+
+    /// Put regions in place that all CPUs have linked.
+    pub fn publish(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let linked = smp().linked();
+        let n = self.pending.iter().take_while(|p| p.0 <= linked).count();
+        for (_, q) in self.pending.drain(..n) {
+            let Some(p) = self.pages.get(&q.page) else {
+                self.free.push(q.index);
+                continue;
+            };
             self.regions += 1;
-            let p = unsafe { &mut *self.pages[&q.page] };
+            // SAFETY: `PageJit::drop` removes pages that are gone.
+            let p = unsafe { &mut **p };
             p.jit.entries.get_mut(&q.slot).unwrap().1 = q.index;
-            p.slots[q.slot as usize] = Insn { op: Op::Jit, rd: 0, rs1: 0, rs2: 0, imm: q.index as i32 };
+            p.slots[q.slot as usize].put(Insn { op: Op::Jit, rd: 0, rs1: 0, rs2: 0, imm: q.index as i32 });
             if self.record {
                 self.recorded.insert((p.hash, q.slot), q.code);
             }
@@ -432,20 +464,21 @@ impl Jit {
 
     /// Did the last region stop at a memory access without a translation?
     #[inline(always)]
-    pub fn take_miss(&mut self, cpu: &Cpu, mm: &mut Mm) -> Miss {
+    pub fn take_miss(&mut self, cpu: &mut Cpu, mm: &mut Mm) -> Miss {
         unsafe {
-            let (va, what) = WANTED;
+            let [va, what] = cpu.wanted;
             if what != 0 {
-                WANTED.1 = 0;
-                if fill(mm, va, va.wrapping_add((what >> 1) - 1), what & 1 == 1) {
+                cpu.wanted[1] = 0;
+                if fill(cpu, mm, va, va.wrapping_add((what >> 1) - 1), what & 1 == 1) {
                     return Miss::Filled;
                 }
             }
-            if MISS == 0 {
+            if cpu.miss == 0 {
                 return Miss::None;
             }
-            let _ = self.missed(cpu, mm, MISS);
-            MISS = 0;
+            let _g = mm.guard();
+            let _ = self.missed(cpu, mm, cpu.miss);
+            cpu.miss = 0;
         }
         Miss::Crossed
     }
@@ -485,35 +518,25 @@ impl Jit {
             }
             c.at.push(cut);
         }
-        let page = &mut *(mm.code_page(LAST).ok()? as *mut CodePage);
-        let slot = (LAST as usize & (PAGE - 1)) / 2;
+        let page = &mut *(mm.code_page(cpu.last).ok()? as *mut CodePage);
+        let slot = (cpu.last as usize & (PAGE - 1)) / 2;
         if page.slots[slot].op == Op::Jit {
             let (insn, f) = page.jit.entries.remove(&(slot as u16))?;
-            page.slots[slot] = insn;
+            page.slots[slot].put(insn);
             self.release(f);
             self.heat[(&page.slots[slot] as *const Insn as usize >> 3) & (HEAT - 1)] = self.threshold - 1;
         }
         None
     }
 
-    /// What was at the slot of a region before it was compiled.
+    /// What was at the slot of a region before it was compiled. None if there
+    /// is no region.
     ///
     /// # Safety
     /// `base` must be the table of a live page.
-    pub unsafe fn original(base: *const Insn, slot: usize) -> Insn {
+    pub unsafe fn original(base: *const Insn, slot: usize) -> Option<Insn> {
         let page = &*(base as *const CodePage);
-        page.jit.entries[&(slot as u16)].0
-    }
-
-    #[inline(always)]
-    pub fn take_trap(&mut self) -> Option<Trap> {
-        unsafe {
-            if FLAG == 0 {
-                return None;
-            }
-            FLAG = 0;
-        }
-        self.trap.take()
+        page.jit.entries.get(&(slot as u16)).filter(|_| page.slots[slot].op == Op::Jit).map(|e| e.0)
     }
 }
 
@@ -529,16 +552,18 @@ pub unsafe fn call(index: i32, cpu: *mut Cpu, budget: i32, page: u64, mm: *mut M
 
 // --- what compiled code calls ------------------------------------------------
 
+/// `Jit::touch` says that a jump target is hot.
 #[cold]
-fn trapped(t: Trap) {
-    jit().trap = Some(t);
-    unsafe { FLAG = 1 }
+#[inline(never)]
+pub fn request(mm: &mut Mm, pva: u64, base: *const Insn, ip: *const Insn) {
+    let _g = mm.guard();
+    jit().request(mm, pva, base, ip);
 }
 
 /// Get a translation for a range. False if it crosses pages or traps.
-unsafe fn fill(mm: &mut Mm, va: u64, last: u64, write: bool) -> bool {
+unsafe fn fill(cpu: &mut Cpu, mm: &mut Mm, va: u64, last: u64, write: bool) -> bool {
     if (va ^ last) >> 12 != 0 {
-        MISS = last & !(PAGE as u64 - 1);
+        cpu.miss = last & !(PAGE as u64 - 1);
         return false;
     }
     if write { mm.wptr(va) } else { mm.rptr(va) }.is_ok()
@@ -561,9 +586,9 @@ pub unsafe extern "C" fn rt_slow(cpu: *mut Cpu, mm: *mut Mm, w: u32, op: u32) ->
         _ => vector::arith(cpu, w),
     };
     match r {
-        Ok(()) => 2 * (mm.stale || !pool().dead_code.is_empty()) as u32,
+        Ok(()) => 2 * (mm.stale || mm.dropped) as u32,
         Err(t) => {
-            trapped(t);
+            cpu.trap = Some(t);
             1
         }
     }
@@ -578,7 +603,7 @@ mod w {
     pub const CALL: u8 = 0x10; pub const RETURN_CALL: u8 = 0x12; pub const RETURN_CALL_INDIRECT: u8 = 0x13;
     pub const DROP: u8 = 0x1a; pub const SELECT: u8 = 0x1b;
     pub const GET: u8 = 0x20; pub const SET: u8 = 0x21; pub const TEE: u8 = 0x22; pub const GLOBAL_GET: u8 = 0x23;
-    pub const I32_LOAD: u8 = 0x28; pub const I64_LOAD: u8 = 0x29; pub const I32_LOAD8_U: u8 = 0x2d;
+    pub const I32_LOAD: u8 = 0x28; pub const I64_LOAD: u8 = 0x29;
     pub const I64_LOAD8_S: u8 = 0x30; pub const I64_LOAD8_U: u8 = 0x31; pub const I64_LOAD16_S: u8 = 0x32;
     pub const I64_LOAD16_U: u8 = 0x33; pub const I64_LOAD32_S: u8 = 0x34; pub const I64_LOAD32_U: u8 = 0x35;
     pub const I64_STORE: u8 = 0x37; pub const I64_STORE8: u8 = 0x3c; pub const I64_STORE16: u8 = 0x3d; pub const I64_STORE32: u8 = 0x3e;
@@ -750,7 +775,8 @@ impl Code {
 fn chain(tail: bool) -> Vec<u8> {
     use w::*;
     let (cpu, budget, mm, t, e) = (0, 1, 2, 3, 4);
-    let mut c = Code(vec![1, 1, I32]);
+    let insn = 5;
+    let mut c = Code(vec![2, 1, I32, 1, I64]);
     c.get(cpu).get(t).mem(I64_STORE, offset_of!(Cpu, pc));
     if tail {
         c.get(budget).i32(1).op(&[I32_SUB]).tee(budget).i32(0).op(&[I32_LT_S, IF, VOID]);
@@ -764,9 +790,10 @@ fn chain(tail: bool) -> Vec<u8> {
         c.get(t).i64(!4095).op(&[I64_AND, I64_EQ, IF, VOID]);
         c.get(e).mem(I32_LOAD, o + offset_of!(CTlbEntry, base));
         c.get(t).op(&[WRAP]).i32(4094).op(&[I32_AND]).i32(2).op(&[I32_SHL, I32_ADD]).tee(e);
-        c.mem(I32_LOAD8_U, 0).i32(Op::Jit as i32).op(&[I32_EQ, IF, VOID]);
+        // At once, because others may change it.
+        c.mem(I64_LOAD, 0).tee(insn).op(&[WRAP]).i32(255).op(&[I32_AND]).i32(Op::Jit as i32).op(&[I32_EQ, IF, VOID]);
         c.get(cpu).get(budget).get(t).i64(!4095).op(&[I64_AND]).get(mm);
-        c.get(e).mem(I32_LOAD, offset_of!(Insn, imm));
+        c.get(insn).i64(8 * offset_of!(Insn, imm) as i64).op(&[I64_SHR_U, WRAP]);
         c.op(&[RETURN_CALL_INDIRECT, 0, 0, END, END]);
     }
     c.get(budget).op(&[END]);
@@ -1573,8 +1600,7 @@ impl Compiler<'_> {
                     self.c.n(w::CALL, F_CHAIN).op(&[w::RETURN]);
                 }
             } else {
-                let last = core::ptr::addr_of!(LAST) as usize as i32;
-                self.c.i32(last).get(PVA).i64(entry).op(&[w::I64_ADD]).mem(w::I64_STORE, 0);
+                self.c.get(CPU).get(PVA).i64(entry).op(&[w::I64_ADD]).mem(w::I64_STORE, offset_of!(Cpu, last));
                 self.c.get(PVA).get(OFF).op(&[w::I64_ADD]).mem(w::I64_STORE, offset_of!(Cpu, pc));
                 self.c.get(BUDGET).op(&[w::RETURN]);
             }
@@ -1900,9 +1926,9 @@ impl Compiler<'_> {
         if let Some(s) = miss {
             self.c.op(&[I32_EQZ, IF, VOID]);
             self.labels.push(Label::Other);
-            let at = core::ptr::addr_of!(WANTED) as usize as i32;
-            self.c.i32(at).get(A).mem(I64_STORE, 0);
-            self.c.i32(at).i64((span as i64) << 1 | write as i64).mem(I64_STORE, 8);
+            let at = offset_of!(Cpu, wanted);
+            self.c.get(CPU).get(A).mem(I64_STORE, at);
+            self.c.get(CPU).i64((span as i64) << 1 | write as i64).mem(I64_STORE, at + 8);
             self.c.i64(s * 2).set(OFF);
             self.trap();
             self.labels.pop();

@@ -60,7 +60,10 @@ await vm.setLimits({ cpus: 1, weight: 2 });
 ```
 
 The hypervisor spreads VMs over threads. They share CPU time by `weight`, and
-`cpus` caps one VM. `memory` is a hard limit that includes the VM's files:
+`cpus` caps one VM. In the Rust hypervisor a VM with more than one, such as
+`cpus: 4.0`, runs several of its programs at the same time, and only takes more
+threads while it has work for them. Threads of one program still share one
+core. `memory` is a hard limit that includes the VM's files:
 writes fail above it, or the largest process is killed. `apt-get install` needs
 about 512 MB.
 
@@ -145,7 +148,8 @@ the token can open TCP connections through the Worker.
 - No JIT on Cloudflare Workers, which cannot compile WebAssembly at run time.
   Only code compiled in advance is fast there; the interpreter is 2 to 6 times
   slower. `jit: 0` turns the JIT off elsewhere.
-- One CPU core per VM. No kernel modules, containers, GPU or systemd services.
+- One CPU core per VM in Node.js, the browser and Workers; in the Rust
+  hypervisor one per program. No kernel modules, containers, GPU or systemd services.
 - Outgoing TCP and DNS only.
 - Files live in memory; use snapshots to keep them.
 

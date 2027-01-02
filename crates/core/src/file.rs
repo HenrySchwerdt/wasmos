@@ -374,12 +374,21 @@ pub struct File {
     pub path: Vec<u8>,
     /// Directory listing, taken at the first read so that it stays stable.
     pub dirents: RefCell<Option<Vec<(Vec<u8>, u64, u8)>>>,
+    /// It may have locks.
+    pub locked: Cell<bool>,
+}
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.locked.get() {
+            crate::lock::file_gone(self);
+        }
+    }
 }
 pub type FileRef = Rc<File>;
 
 impl File {
     pub fn new(kind: FileKind, flags: u32, path: &[u8]) -> FileRef {
-        Rc::new(File { kind, flags: Cell::new(flags), pos: Cell::new(0), path: path.to_vec(), dirents: RefCell::new(None) })
+        Rc::new(File { kind, flags: Cell::new(flags), pos: Cell::new(0), path: path.to_vec(), dirents: RefCell::new(None), locked: Cell::new(false) })
     }
     pub fn nonblock(&self) -> bool {
         self.flags.get() & O_NONBLOCK != 0

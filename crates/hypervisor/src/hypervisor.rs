@@ -72,7 +72,9 @@ pub struct Limits {
     /// Bytes that the guest may use, including its files. Above it writes fail,
     /// or the largest process is killed.
     pub memory: usize,
-    /// Share of one core, at most 1
+    /// How many cores it may use, at most 16. Above 1 the guest has several
+    /// CPUs, for programs that run at the same time. Threads of one program
+    /// take turns on one.
     pub cpus: f64,
     /// Share of the CPU time when not everyone gets enough
     pub weight: f64,
@@ -88,8 +90,8 @@ impl Limits {
         if !(32 * MB..=4095 * MB).contains(&self.memory) {
             return bad("memory must be between 32 MB and 4095 MB");
         }
-        if !(self.cpus > 0.0 && self.cpus <= 1.0) {
-            return bad("cpus must be above 0 and at most 1");
+        if !(self.cpus > 0.0 && self.cpus <= crate::cpus::MAX as f64) {
+            return bad("cpus must be above 0 and at most 16");
         }
         if !(self.weight > 0.0 && self.weight.is_finite()) {
             return bad("weight must be above 0");
@@ -353,11 +355,12 @@ impl Machine {
         }
         let (platform, memory, attach) = (hv.platform.clone(), limits.memory as u32, Arc::downgrade(&core));
         let sink = self.sink(&core);
+        let cpus = hv.cpus(&limits);
         let snapshot = if let Life::Asleep(s, _) = life { Some(s.clone()) } else { None };
         let started = core.call(move |slot| {
             *slot = Some(match snapshot {
-                Some(s) => vm::Vm::restore(platform, &s, memory, sink, attach)?,
-                None => vm::Vm::boot(platform, memory, sink, attach)?,
+                Some(s) => vm::Vm::restore(platform, &s, memory, cpus, sink, attach)?,
+                None => vm::Vm::boot(platform, memory, cpus, sink, attach)?,
             });
             Ok(())
         });
@@ -628,7 +631,13 @@ impl Vm {
         };
         if let (Life::Awake(core), Some(hv)) = (&*life, self.0.hv.upgrade()) {
             hv.scheduler.set(id, limits.cpus, limits.weight);
-            core.call(move |slot| slot.as_mut().ok_or(Error::Gone)?.set_memory(limits.memory as u32)).await?;
+            let cpus = hv.cpus(&limits);
+            core.call(move |slot| {
+                let vm = slot.as_mut().ok_or(Error::Gone)?;
+                vm.set_cpus(cpus)?;
+                vm.set_memory(limits.memory as u32)
+            })
+            .await?;
         }
         Ok(())
     }
@@ -911,6 +920,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 impl Inner {
+    /// How many CPUs a VM has.
+    fn cpus(&self, limits: &Limits) -> usize {
+        // More than there are threads would only wait for each other. And only
+        // the JIT's loop can run next to others.
+        if self.platform.jit == 0 { 1 } else { (limits.cpus.ceil() as usize).clamp(1, self.threads.max(1)) }
+    }
+
     /// Stands for everything that the memory of a VM refers to.
     fn engine(&self) -> Result<u64> {
         let index = self.platform.image.get("index").map_err(|e| Error::Image(format!("index: {e}")))?;

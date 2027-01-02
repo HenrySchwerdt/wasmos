@@ -5,6 +5,7 @@ use crate::file::*;
 use crate::frames::{pool, PAGE};
 use crate::fs::{dir_path, Inode, InodeRef, Kind};
 use crate::kernel::*;
+use crate::lock;
 use crate::mm::{Vma, TASK_SIZE};
 use crate::net::{pair, Addr, Sock, SockState, AF_INET, AF_UNIX, SOCK_STREAM};
 use crate::procfs::ProcNode;
@@ -246,6 +247,9 @@ impl Kernel {
                     return Err(EBADF.into());
                 }
                 let old = t.files.borrow_mut().set(a[1] as usize, f, a[2] as u32 & O_CLOEXEC != 0);
+                if let Some((f, _)) = &old {
+                    lock::closed(t.pid, f);
+                }
                 drop(old);
                 Ok(a[1] as i64)
             }
@@ -255,7 +259,11 @@ impl Kernel {
             28 => Ok(0),
             29 => self.ioctl(t, a),
             30 | 31 => Ok(0),
-            32 => fd(a[0]).map(|_| 0).map_err(Stop::Err),
+            32 => match lock::flock(&fd(a[0])?, a[1] as u32 & !4)? {
+                true => Ok(0),
+                false if a[1] & 4 != 0 => Err(EAGAIN.into()),
+                false => Err(Stop::Block),
+            },
             33 => {
                 let r = self.at(t, a[0], a[1], false)?;
                 if r.node.is_some() {
@@ -470,6 +478,7 @@ impl Kernel {
             57 => {
                 let f = t.files.borrow_mut().fds.get_mut(a[0] as u32 as usize).and_then(|f| f.take()).ok_or(EBADF)?;
                 self.epoll_forget(t, a[0] as i32);
+                lock::closed(t.pid, &f.0);
                 drop(f);
                 Ok(0)
             }
@@ -487,6 +496,9 @@ impl Kernel {
                     }
                 }
                 drop(fds);
+                for (f, _) in dropped.iter().flatten() {
+                    lock::closed(t.pid, f);
+                }
                 Ok(0)
             }
             59 => {
@@ -756,7 +768,7 @@ impl Kernel {
                 if a[1] < 8 {
                     return Err(EINVAL.into());
                 }
-                mm.w64(a[2], 1)?;
+                mm.w64(a[2], (1 << crate::smp::smp().count) - 1)?;
                 Ok(8)
             }
             124 => {
@@ -802,9 +814,7 @@ impl Kernel {
                     t.pending |= bit;
                     t.pid
                 } else {
-                    let o = self.tasks.get_mut(&tid).ok_or(ESRCH)?;
-                    o.pending |= bit;
-                    o.pid
+                    self.post(tid, bit).ok_or(ESRCH)?
                 };
                 if let Some(p) = self.procs.get_mut(&pid) {
                     p.info.insert(sig as u32, (t.pid, -6, 0));
@@ -1891,12 +1901,46 @@ impl Kernel {
                 f.flags.set(f.flags.get() & !m | a[2] as u32 & m);
                 Ok(0)
             }
-            // One container, one user: locks are always free.
-            5 | 36 => {
-                mm.write(a[2], &2u16.to_le_bytes())?;
-                Ok(0)
+            5..=7 | 36..=38 => {
+                drop(fds);
+                let mut b: [u8; 32] = mm.bytes(a[2], 32)?.try_into().unwrap();
+                let n = |i: usize| i64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                let from = match b[2] {
+                    0 => 0,
+                    1 => f.pos.get() as i64,
+                    2 => f.inode().map_or(0, |i| i.size.get() as i64),
+                    _ => return Err(EINVAL.into()),
+                };
+                let (at, len) = (from + n(8), n(16));
+                let (start, end) = if len < 0 { (at + len, at) } else { (at, at.saturating_add(len)) };
+                if start < 0 {
+                    return Err(EINVAL.into());
+                }
+                let end = if len == 0 { u64::MAX } else { end as u64 };
+                let r = lock::Range { kind: u16::from_le_bytes([b[0], b[1]]), start: start as u64, end };
+                let pid = (a[1] < 36).then_some(t.pid);
+                if a[1] == 5 || a[1] == 36 {
+                    match lock::get(&f, pid, &r) {
+                        None => b[..2].copy_from_slice(&2u16.to_le_bytes()),
+                        Some((l, pid)) => {
+                            b[..2].copy_from_slice(&l.kind.to_le_bytes());
+                            b[2..4].fill(0);
+                            b[8..16].copy_from_slice(&l.start.to_le_bytes());
+                            let len = if l.end == u64::MAX { 0 } else { l.end - l.start };
+                            b[16..24].copy_from_slice(&len.to_le_bytes());
+                            b[24..28].copy_from_slice(&pid.to_le_bytes());
+                        }
+                    }
+                    mm.write(a[2], &b)?;
+                    return Ok(0);
+                }
+                match lock::set(&f, pid, &r)? {
+                    true => Ok(0),
+                    false if a[1] == 6 || a[1] == 37 => Err(EAGAIN.into()),
+                    false => Err(Stop::Block),
+                }
             }
-            6 | 7 | 37 | 38 | 8 | 10 | 15 | 1033 => Ok(0),
+            8 | 10 | 15 | 1033 => Ok(0),
             9 | 11 | 1034 => Ok(0),
             1031 | 1032 => Ok(PIPE_CAP as i64),
             _ => Err(EINVAL.into()),
@@ -2417,6 +2461,7 @@ impl Kernel {
             futex: None,
             woken: false,
             progress: 0,
+            ran: 0,
             name: t.name,
         };
         if flags & CLONE_VFORK != 0 {

@@ -17,6 +17,9 @@ extern "C" {
     fn net_send(id: u32, ptr: *const u8, len: usize);
     fn net_close(id: u32, close: u32);
     fn jit(ptr: *const u8, len: usize, table: u32) -> u32;
+    fn lock() -> u32;
+    fn unlock();
+    fn wake(cpus: u32, stacks: *const u32);
 }
 
 struct Js;
@@ -48,15 +51,30 @@ impl Host for Js {
     fn net_close(&mut self, id: u32, close: bool) {
         unsafe { net_close(id, close as u32) }
     }
+    fn lock(&mut self) -> u32 {
+        unsafe { lock() }
+    }
+    fn unlock(&mut self) {
+        unsafe { unlock() }
+    }
+    fn wake(&mut self, cpus: usize) {
+        unsafe { wake(cpus as u32, stacks()) }
+    }
 }
 
 thread_local! {
-    static KERNEL: RefCell<Option<Kernel>> = const { RefCell::new(None) };
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+static mut KERNEL: Option<Box<Kernel>> = None;
+
+fn kernel() -> *mut Kernel {
+    // SAFETY: the host lets only one CPU call at a time; `run` is the exception.
+    unsafe { (*core::ptr::addr_of_mut!(KERNEL)).as_deref_mut().expect("boot first") }
+}
 fn with<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
-    KERNEL.with(|k| f(k.borrow_mut().as_mut().expect("boot first")))
+    // SAFETY: see `kernel`
+    f(unsafe { &mut *kernel() })
 }
 /// A buffer that the host allocated with `alloc`; freed after the call.
 fn take(ptr: *mut u8, len: usize) -> Vec<u8> {
@@ -84,7 +102,8 @@ pub extern "C" fn boot(ptr: *mut u8, len: usize, memory_limit: u32) -> i32 {
     match Kernel::new(Box::new(Js), &d) {
         Some(k) => {
             set_memory(memory_limit);
-            KERNEL.with(|c| *c.borrow_mut() = Some(k));
+            // SAFETY: nothing uses it yet.
+            unsafe { KERNEL = Some(Box::new(k)) };
             0
         }
         None => -1,
@@ -114,14 +133,40 @@ pub extern "C" fn spawn(ptr: *mut u8, len: usize, rows: u32, cols: u32) -> i32 {
 
 /// Run a slice. -1: call again, -2: no process left, -3: waiting for an event,
 /// otherwise waiting for an event or this many milliseconds.
+/// With several CPUs, each has an instance with the same memory and its own
+/// stack. They call it at the same time, holding a lock that `unlock` and
+/// `lock` give back and take.
+/// `cpu` is the number of this one, + 256 if others have something to do.
 #[no_mangle]
-pub extern "C" fn run(ms: f64, turns: u32) -> f64 {
-    with(|k| match k.run((ms * 1e6) as u64, turns) {
+pub extern "C" fn run(ms: f64, turns: u32, cpu: u32) -> f64 {
+    match unsafe { Kernel::run_on(kernel(), cpu as usize & 255, cpu >> 8 != 0, (ms * 1e6) as u64, turns) } {
         Status::Running => -1.0,
         Status::Empty => -2.0,
         Status::Idle(None) => -3.0,
         Status::Idle(Some(t)) => (t as f64 / 1e6 - unsafe { mono_ms() }).max(0.0),
-    })
+    }
+}
+
+const STACK: usize = 512 << 10;
+static mut STACKS: Vec<Box<[u128]>> = Vec::new();
+
+static mut TOPS: [u32; wasmos_core::smp::MAX] = [0; wasmos_core::smp::MAX];
+
+/// Upper ends of the stacks for all CPUs but the first.
+unsafe fn stacks() -> *const u32 {
+    let stacks = &mut *core::ptr::addr_of_mut!(STACKS);
+    while stacks.len() + 1 < wasmos_core::smp::smp().count {
+        let s: Box<[u128]> = vec![0; STACK / 16].into();
+        TOPS[stacks.len()] = s.as_ptr_range().end as usize as u32;
+        stacks.push(s);
+    }
+    core::ptr::addr_of!(TOPS).cast()
+}
+
+/// How many CPUs there are.
+#[no_mangle]
+pub extern "C" fn cpus(n: u32) {
+    with(|k| k.set_cpus(n as usize));
 }
 
 #[no_mangle]
@@ -230,6 +275,13 @@ pub extern "C" fn trim(template: u32) {
             k.reclaim(true);
         }
         wasmos_core::frames::pool().scrub();
+        // SAFETY: the other CPUs are away.
+        for s in unsafe { &mut *core::ptr::addr_of_mut!(STACKS) } {
+            // Looking at pages that were never used costs no memory.
+            for page in s.chunks_mut(256).filter(|p| p.iter().any(|v| *v != 0)) {
+                page.fill(0);
+            }
+        }
     })
 }
 

@@ -5,7 +5,7 @@
 //! page are a pointer addition and there is no block lookup.
 
 #[derive(Clone, Copy, Debug)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Insn {
     pub op: Op,
     pub rd: u8,
@@ -15,6 +15,20 @@ pub struct Insn {
 }
 
 impl Insn {
+    /// Replace an instruction of live code. Others may run it, so they must see
+    /// either the old one or the new one.
+    #[inline(always)]
+    pub fn put(&mut self, new: Insn) {
+        // SAFETY: a struct of that size and alignment without padding
+        unsafe { (self as *mut Insn).cast::<u64>().write_volatile(core::mem::transmute::<Insn, u64>(new)) }
+    }
+    /// # Safety
+    /// `at` must be in a live table.
+    #[inline(always)]
+    pub unsafe fn get(at: *const Insn) -> Insn {
+        core::mem::transmute::<u64, Insn>(at.cast::<u64>().read_volatile())
+    }
+
     /// A load or store that compiled code does itself.
     pub fn is_memory(&self) -> bool {
         use Op::*;

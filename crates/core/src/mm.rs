@@ -75,6 +75,11 @@ struct Pte {
     w: bool,
     /// The mapping allows reads.
     r: bool,
+    /// The mapping allows writes, and nobody else sees them: no copy is
+    /// needed, and there is no decoded code.
+    direct: bool,
+    /// Its decoded code, if the first is the same as `flushes`
+    code: (u32, *const Insn),
 }
 
 #[derive(Clone)]
@@ -97,6 +102,27 @@ pub struct Mm {
     pub brk: u64,
     /// A page got a new frame; compiled code must not use old translations.
     pub stale: bool,
+    /// Decoded code went away through a write of this program.
+    pub dropped: bool,
+    /// It runs without the lock.
+    pub free: bool,
+    /// Has shared memory that can be written.
+    pub shared: bool,
+    /// Who ran here last
+    pub last_tid: i32,
+    flushes: u32,
+}
+
+/// The lock while it exists, see `Mm::guard`.
+pub struct Guard(Option<*mut Mm>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(mm) = self.0 {
+            // SAFETY: made from the address space that this CPU runs.
+            unsafe { (*mm).free = true };
+            crate::smp::unlock();
+        }
+    }
 }
 
 impl Mm {
@@ -111,7 +137,32 @@ impl Mm {
             brk_start: 0,
             brk: 0,
             stale: false,
+            dropped: false,
+            free: false,
+            shared: false,
+            last_tid: 0,
+            flushes: 0,
         }
+    }
+
+    /// Hold the lock, if the program runs without it.
+    #[inline(always)]
+    pub fn guard(&mut self) -> Guard {
+        if !self.free {
+            return Guard(None);
+        }
+        crate::smp::lock();
+        self.free = false;
+        Guard(Some(self))
+    }
+
+    /// A program is about to run here.
+    pub fn begin(&mut self) {
+        if self.flushes != pool().flushes {
+            self.flushes = pool().flushes;
+            self.flush_tlb();
+        }
+        self.dropped = false;
     }
 
     pub fn flush_tlb(&mut self) {
@@ -136,17 +187,23 @@ impl Mm {
         n.vmas = self.vmas.clone();
         n.brk_start = self.brk_start;
         n.brk = self.brk;
+        n.shared = self.shared;
         n.pt.reserve(self.pt.len());
         // Shared mappings keep their write permission.
         let shared: Vec<(u64, u64)> = self.vmas.iter().filter(|(_, v)| v.shared).map(|(s, v)| (s >> 12, v.end >> 12)).collect();
         for (vpn, pte) in self.pt.iter_mut() {
             p.inc(pte.frame);
+            pte.direct = false;
             if pte.w && !shared.iter().any(|(s, e)| vpn >= s && vpn < e) {
                 pte.w = false;
             }
             n.pt.insert(*vpn, *pte);
         }
         self.tlb_w.fill(EMPTY);
+        // The same pages are there, so what is known about them stays right.
+        n.tlb_r = self.tlb_r;
+        n.ctlb = self.ctlb;
+        n.flushes = self.flushes;
         n
     }
 
@@ -234,6 +291,7 @@ impl Mm {
     pub fn map(&mut self, start: u64, len: u64, vma: Vma) {
         let end = start + len;
         self.unmap(start, end);
+        self.shared |= vma.shared && vma.prot & PROT_WRITE != 0;
         // Merge with an adjacent anonymous mapping to keep the tree small.
         if vma.file.is_none() && !vma.shared {
             if let Some((_, prev)) = self.vmas.range_mut(..start).next_back() {
@@ -260,6 +318,7 @@ impl Mm {
                 break;
             }
             v.prot = prot;
+            self.shared |= v.shared && prot & PROT_WRITE != 0;
             at = v.end;
         }
         let (s, e) = (start >> 12, at.min(end) >> 12);
@@ -267,12 +326,14 @@ impl Mm {
             for vpn in s..e {
                 if let Some(pte) = self.pt.get_mut(&vpn) {
                     pte.r = prot & 7 != 0;
+                    (pte.direct, pte.code.1) = (false, core::ptr::null());
                 }
             }
         } else {
             for (vpn, pte) in self.pt.iter_mut() {
                 if (s..e).contains(vpn) {
                     pte.r = prot & 7 != 0;
+                    (pte.direct, pte.code.1) = (false, core::ptr::null());
                 }
             }
         }
@@ -338,7 +399,7 @@ impl Mm {
                 }
                 let n = if pte.frame == ZERO { p.alloc_zeroed() } else { p.alloc_copy(pte.frame) };
                 p.dec(pte.frame);
-                self.pt.insert(vpn, Pte { frame: n, w: true, r: true });
+                self.pt.insert(vpn, Pte { frame: n, w: true, r: true, direct: false, code: (0, core::ptr::null()) });
                 self.flush_page(va);
                 self.stale = true;
                 return Ok(n);
@@ -362,7 +423,7 @@ impl Mm {
                         Err(PageErr::Eof) => return Err(Trap::Bus(va)),
                     };
                     p.inc(f);
-                    Pte { frame: f, w: can_write, r: true }
+                    Pte { frame: f, w: can_write, r: true, direct: false, code: (0, core::ptr::null()) }
                 } else {
                     let f = match ino.page_for_read(idx as usize) {
                         Ok(f) => f,
@@ -370,17 +431,17 @@ impl Mm {
                         Err(PageErr::Eof) => return Err(Trap::Bus(va)),
                     };
                     if write {
-                        Pte { frame: p.alloc_copy(f), w: true, r: true }
+                        Pte { frame: p.alloc_copy(f), w: true, r: true, direct: false, code: (0, core::ptr::null()) }
                     } else {
                         p.inc(f);
-                        Pte { frame: f, w: false, r: true }
+                        Pte { frame: f, w: false, r: true, direct: false, code: (0, core::ptr::null()) }
                     }
                 }
             }
-            None if write || shared => Pte { frame: p.alloc_zeroed(), w: true, r: true },
+            None if write || shared => Pte { frame: p.alloc_zeroed(), w: true, r: true, direct: false, code: (0, core::ptr::null()) },
             None => {
                 p.inc(ZERO);
-                Pte { frame: ZERO, w: false, r: true }
+                Pte { frame: ZERO, w: false, r: true, direct: false, code: (0, core::ptr::null()) }
             }
         };
         self.pt.insert(vpn, pte);
@@ -401,7 +462,14 @@ impl Mm {
         let page = va & !PM;
         let i = ((va >> 12) & TLB_MASK) as usize;
         if self.tlb_r[i].tag != page {
-            let f = self.fault(va, PROT_READ)?;
+            // Pages that are there need no lock: others do not change them.
+            let f = match self.pt.get(&(va >> 12)) {
+                Some(pte) if pte.r => pte.frame,
+                _ => {
+                    let _g = self.guard();
+                    self.fault(va, PROT_READ)?
+                }
+            };
             self.tlb_r[i] = TlbEntry { tag: page, add: (pool().ptr(f) as usize).wrapping_sub(page as usize) };
         }
         Ok(self.tlb_r[i].add.wrapping_add(va as usize) as *mut u8)
@@ -413,15 +481,34 @@ impl Mm {
         let page = va & !PM;
         let i = ((va >> 12) & TLB_MASK) as usize;
         if self.tlb_w[i].tag != page {
-            let f = self.fault(va, PROT_WRITE)?;
-            if pool().drop_code(f) {
-                self.ctlb.fill(CEMPTY);
-            }
+            let f = match self.pt.get(&(va >> 12)) {
+                Some(pte) if pte.direct => pte.frame,
+                _ => self.first_write(va)?,
+            };
             self.tlb_w[i] = TlbEntry { tag: page, add: (pool().ptr(f) as usize).wrapping_sub(page as usize) };
             // The frame may have changed under a read entry (copy on write).
             self.tlb_r[i] = self.tlb_w[i];
         }
         Ok(self.tlb_w[i].add.wrapping_add(va as usize) as *mut u8)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_write(&mut self, va: u64) -> Result<FrameId, Trap> {
+        let _g = self.guard();
+        let f = self.fault(va, PROT_WRITE)?;
+        if pool().drop_code(f) {
+            self.dropped = true;
+            self.ctlb.fill(CEMPTY);
+            if self.shared {
+                // The page may be at other places, too.
+                pool().flushes += 1;
+            }
+        }
+        let pte = self.pt.get_mut(&(va >> 12)).unwrap();
+        pte.code.1 = core::ptr::null();
+        pte.direct = !self.shared;
+        Ok(f)
     }
 
     #[cold]
@@ -515,6 +602,17 @@ impl Mm {
     #[cold]
     #[inline(never)]
     pub fn code_page(&mut self, va: u64) -> Result<*const Insn, Trap> {
+        let base = match self.pt.get(&(va >> 12)) {
+            // Others may drop it, but not free it while this program runs.
+            Some(pte) if !pte.code.1.is_null() && pte.code.0 == self.flushes => pte.code.1,
+            _ => self.first_fetch(va)?,
+        };
+        self.ctlb[((va >> 12) & CTLB_MASK) as usize] = CTlbEntry { tag: va & !PM, base };
+        Ok(base)
+    }
+
+    fn first_fetch(&mut self, va: u64) -> Result<*const Insn, Trap> {
+        let _g = self.guard();
         let f = self.fault(va, PROT_EXEC)?;
         let p = pool();
         let raw = p.ptr(f) as *const u8;
@@ -526,13 +624,18 @@ impl Mm {
             m.code = Some(c);
             p.extra += size_of::<CodePage>() / PAGE;
             // Later writes must take the slow path to drop the decoded code.
-            self.tlb_w.fill(EMPTY);
+            for e in &mut self.tlb_w {
+                if e.add.wrapping_add(e.tag as usize) == raw as usize {
+                    *e = EMPTY;
+                }
+            }
         }
         let page = p.meta(f).code.as_mut().unwrap();
         jit().enter(page);
         let base = page.slots.as_ptr();
-        let tag = va & !PM;
-        self.ctlb[((va >> 12) & CTLB_MASK) as usize] = CTlbEntry { tag, base };
+        let pte = self.pt.get_mut(&(va >> 12)).unwrap();
+        pte.direct = false;
+        pte.code = (self.flushes, base);
         Ok(base)
     }
 
@@ -558,6 +661,34 @@ fn hash(raw: *const u8) -> u64 {
     h.iter().fold(0, |a, v| (a ^ v ^ (v >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(27))
 }
 
+/// Decode the slot `i` of a code page, and what is sure to run after it: the
+/// JIT takes decoded code for code that ran.
+///
+/// # Safety
+/// As `decode_slot`
+#[cold]
+#[inline(never)]
+pub unsafe fn decode_run(base: *const Insn, mut i: usize) {
+    let raw = (*(base as *const CodePage)).raw;
+    let len = |i: usize| if (raw.add(i * 2) as *const u16).read() & 3 == 3 { 2 } else { 1 };
+    for _ in 0..32 {
+        if i >= SLOTS || (*base.add(i)).op != Op::Undecoded {
+            return;
+        }
+        decode_slot(base, i);
+        use Op::*;
+        match (*base.add(i)).op {
+            J | Jal | JalFar | CallFar | Jalr | Ret | Ecall | Ebreak | Illegal | Cross | PageEnd => return,
+            Beq | Bne | Blt | Bge | Bltu | Bgeu | BeqFar | BneFar | BltFar | BgeFar | BltuFar | BgeuFar | AddiBne => return,
+            PcRel | LdPcRel | SlliSrli => i += len(i),
+            _ => {}
+        }
+        if i < SLOTS {
+            i += len(i);
+        }
+    }
+}
+
 /// Decode the slot `i` of a code page in place.
 ///
 /// # Safety
@@ -566,6 +697,9 @@ fn hash(raw: *const u8) -> u64 {
 #[inline(never)]
 pub unsafe fn decode_slot(base: *const Insn, i: usize) {
     let page = &mut *(base as *mut CodePage);
+    if page.slots[i].op != Op::Undecoded {
+        return;
+    }
     let raw = page.raw;
     let fetch = |i: usize| -> Option<Insn> {
         if i >= SLOTS {
@@ -582,13 +716,14 @@ pub unsafe fn decode_slot(base: *const Insn, i: usize) {
             Some(decode(lo, Some(i as u32 * 2)))
         }
     };
-    page.slots[i] = match fetch(i) {
+    let insn = match fetch(i) {
         None => Insn { op: Op::Cross, ..PAGE_END },
         Some(a) => {
             let len = if (raw.add(i * 2) as *const u16).read() & 3 == 3 { 2 } else { 1 };
             fetch(i + len).and_then(|b| fuse(a, b, (i + len) as u32 * 2)).unwrap_or(a)
         }
     };
+    page.slots[i].put(insn);
 }
 
 impl Drop for Mm {

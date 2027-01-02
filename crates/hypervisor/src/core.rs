@@ -1,6 +1,7 @@
 //! A VM while it is awake: what the threads of the scheduler run.
 
 use crate::scheduler::{Run, Scheduler};
+use crate::cpus::Cpus;
 use crate::vm::{Step, Vm};
 use crate::{Error, Result};
 use std::collections::VecDeque;
@@ -29,6 +30,8 @@ pub struct Core {
     scheduler: Arc<Scheduler>,
     id: AtomicU64,
     vm: Mutex<Option<Vm>>,
+    /// The other CPUs of the VM, when it has used them
+    cpus: Mutex<Option<Arc<Cpus>>>,
     /// `None` after the end
     inbox: Mutex<Option<VecDeque<Job>>>,
     owed: AtomicUsize,
@@ -41,6 +44,7 @@ impl Core {
             scheduler,
             id: AtomicU64::new(0),
             vm: Mutex::new(None),
+            cpus: Mutex::new(None),
             inbox: Mutex::new(Some(VecDeque::new())),
             owed: AtomicUsize::new(0),
             observer,
@@ -92,7 +96,45 @@ impl Core {
         self.owed.load(Ordering::Acquire) > OWED
     }
 
+    /// Let more CPUs of the VM run.
+    pub fn start(&self, cpus: &Arc<Cpus>, which: u32) {
+        let mut own = self.cpus.lock().unwrap();
+        if !own.as_ref().is_some_and(|c| Arc::ptr_eq(c, cpus)) {
+            *own = Some(cpus.clone());
+        }
+        drop(own);
+        for cpu in (0..32).filter(|n| which >> n & 1 != 0) {
+            self.scheduler.wake_cpu(self.id(), cpu);
+        }
+    }
+
+    /// One slice of another CPU than the first
+    fn help(&self, cpu: usize) -> Step {
+        let Some(cpus) = self.cpus.lock().unwrap().clone() else { return Step::Wait };
+        let r = catch_unwind(AssertUnwindSafe(|| cpus.help(cpu, self.stopped())));
+        let (step, first) = r.unwrap_or_else(|_| Err(Error::Vm("internal error".into()))).unwrap_or_else(|e| {
+            // The first CPU tells everyone.
+            cpus.fail(e);
+            (Step::Wait, true)
+        });
+        if first {
+            self.scheduler.wake(self.id());
+        }
+        step
+    }
+
     fn run(&self, slot: &mut Option<Vm>) -> Result<Step> {
+        if let Some(vm) = slot {
+            vm.enter()?;
+        }
+        let r = self.run_first(slot);
+        if let Some(vm) = slot {
+            vm.leave();
+        }
+        r
+    }
+
+    fn run_first(&self, slot: &mut Option<Vm>) -> Result<Step> {
         let mut event = false;
         loop {
             let Some(job) = self.inbox.lock().unwrap().as_mut().and_then(|i| i.pop_front()) else { break };
@@ -107,7 +149,7 @@ impl Core {
         }
         let r = vm.step()?;
         vm.idle = match r {
-            Step::Again => None,
+            Step::Again | Step::Others => None,
             Step::Wait => Some(None),
             Step::Until(t) => Some(Some(t)),
         };
@@ -127,7 +169,10 @@ impl Core {
 }
 
 impl Run for Core {
-    fn step(&self) -> Step {
+    fn step(&self, cpu: usize) -> Step {
+        if cpu > 0 {
+            return self.help(cpu);
+        }
         let mut slot = self.vm.lock().unwrap_or_else(|e| e.into_inner());
         let r = catch_unwind(AssertUnwindSafe(|| self.run(&mut slot)));
         match r {
@@ -141,6 +186,7 @@ impl Run for Core {
         // Those who wait for an answer learn that there is none.
         let jobs = self.inbox.lock().unwrap().take();
         drop(jobs);
+        self.cpus.lock().unwrap().take();
     }
 }
 

@@ -387,7 +387,9 @@ impl Inode {
     pub fn write_page(&self, off: u64, data: &[u8]) -> Result<(), PageErr> {
         let (idx, o) = ((off / PAGE as u64) as usize, off as usize % PAGE);
         let f = self.own_page(idx)?;
-        pool().drop_code(f);
+        if pool().drop_code(f) {
+            pool().flushes += 1;
+        }
         pool().slice(f)[o..o + data.len()].copy_from_slice(data);
         let end = off + data.len() as u64;
         if end > self.size.get() {

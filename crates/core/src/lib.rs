@@ -13,10 +13,12 @@ pub mod insn;
 pub mod interp;
 pub mod jit;
 pub mod kernel;
+pub mod lock;
 pub mod mm;
 pub mod net;
 pub mod procfs;
 pub mod signal;
+pub mod smp;
 pub mod syscall;
 pub mod vector;
 
@@ -36,4 +38,13 @@ pub trait Host {
     fn net_send(&mut self, id: u32, data: &[u8]);
     /// No more data will be sent (`close` false) or the socket is gone.
     fn net_close(&mut self, id: u32, close: bool);
+
+    // For several CPUs, see `smp`.
+    /// Returns the number of this CPU, + 256 if it should end its slice.
+    fn lock(&mut self) -> u32 {
+        0
+    }
+    fn unlock(&mut self) {}
+    /// So many more programs could run now.
+    fn wake(&mut self, _cpus: usize) {}
 }

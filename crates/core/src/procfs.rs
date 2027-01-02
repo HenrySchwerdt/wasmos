@@ -1,5 +1,6 @@
 //! The parts of /proc that programs actually read.
 
+use crate::smp::smp;
 use crate::abi::*;
 use crate::file::{FileKind, FileRef};
 use crate::frames::{pool, PAGE};
@@ -85,7 +86,7 @@ impl Kernel {
             },
             TaskDir(p) => {
                 let t = s.parse::<i32>().ok()?;
-                if t != p && self.tasks.get(&t).is_none_or(|x| x.pid != p) {
+                if t != p && !self.others().any(|x| x.tid == t && x.pid == p) {
                     return None;
                 }
                 Thread(p, t)
@@ -112,7 +113,7 @@ impl Kernel {
                 let task = matches!(n, Pid(_)).then_some(&"task");
                 PID.iter().chain(&["fd", "exe", "cwd", "root"]).chain(task).map(|s| s.to_string()).collect()
             }
-            TaskDir(p) => self.tasks.values().filter(|x| x.pid == p).map(|x| x.tid).chain((t.pid == p).then_some(t.tid)).map(|x| x.to_string()).collect(),
+            TaskDir(p) => self.others().filter(|x| x.pid == p).map(|x| x.tid).chain((t.pid == p).then_some(t.tid)).map(|x| x.to_string()).collect(),
             FdDir(p) => match self.proc_files(t, p) {
                 Some(f) => f.borrow().fds.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i.to_string()).collect(),
                 None => vec![],
@@ -125,7 +126,7 @@ impl Kernel {
     }
 
     fn proc_files<'a>(&'a self, t: &'a Task, p: i32) -> Option<&'a std::rc::Rc<std::cell::RefCell<crate::file::FdTable>>> {
-        if t.pid == p { Some(&t.files) } else { self.tasks.values().find(|x| x.pid == p).map(|x| &x.files) }
+        if t.pid == p { Some(&t.files) } else { self.others().find(|x| x.pid == p).map(|x| &x.files) }
     }
 
     pub fn proc_fd(&self, t: &Task, p: i32, fd: i32) -> Option<FileRef> {
@@ -137,7 +138,7 @@ impl Kernel {
             SelfLink => t.pid.to_string().into_bytes(),
             Exe(p) => self.procs.get(&p)?.exe.clone(),
             Cwd(p) => {
-                let d = if p == t.pid { t.fs.borrow().cwd.clone() } else { self.tasks.values().find(|x| x.pid == p)?.fs.borrow().cwd.clone() };
+                let d = if p == t.pid { t.fs.borrow().cwd.clone() } else { self.others().find(|x| x.pid == p)?.fs.borrow().cwd.clone() };
                 crate::fs::dir_path(&d)
             }
             RootLink(_) => b"/".to_vec(),
@@ -152,17 +153,17 @@ impl Kernel {
             return Ok(crate::file::File::new(FileKind::Bytes(s.into(), ino.clone()), flags, b"/proc/sys"));
         }
         let mut s = String::new();
-        let other;
         let task = if p == t.pid || p == 0 {
             Some(t)
         } else {
-            other = self.tasks.values().find(|x| x.pid == p);
-            other.map(|b| &**b)
+            self.others().find(|x| x.pid == p)
         };
         let up = mono_ns() - self.boot_ns;
         let raw: Option<Vec<u8>> = match (name, p) {
             ("cpuinfo", _) => {
-                s.push_str("processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdcv_zicbom_zicboz_zicond_zba_zbb_zbs\nmmu\t\t: sv39\nuarch\t\t: wasmos\n\n");
+                for n in 0..smp().count {
+                    let _ = write!(s, "processor\t: {n}\nhart\t\t: {n}\nisa\t\t: rv64imafdcv_zicbom_zicboz_zicond_zba_zbb_zbs\nmmu\t\t: sv39\nuarch\t\t: wasmos\n\n");
+                }
                 None
             }
             ("meminfo", _) => {
@@ -174,7 +175,12 @@ impl Kernel {
             }
             ("stat", 0) => {
                 let j = up / 10_000_000;
-                let _ = write!(s, "cpu  {j} 0 0 0 0 0 0 0 0 0\ncpu0 {j} 0 0 0 0 0 0 0 0 0\nbtime {}\nprocesses {}\n", (crate::kernel::real_ns() - up) / 1_000_000_000, self.next_pid);
+                let n = smp().count as u64;
+                let _ = writeln!(s, "cpu  {} 0 0 0 0 0 0 0 0 0", j * n);
+                for i in 0..n {
+                    let _ = writeln!(s, "cpu{i} {j} 0 0 0 0 0 0 0 0 0");
+                }
+                let _ = write!(s, "btime {}\nprocesses {}\n", (crate::kernel::real_ns() - up) / 1_000_000_000, self.next_pid);
                 None
             }
             ("uptime", _) => {
@@ -186,7 +192,7 @@ impl Kernel {
                 None
             }
             ("loadavg", _) => {
-                let _ = writeln!(s, "0.00 0.00 0.00 1/{} {}", self.tasks.len() + 1, self.next_pid);
+                let _ = writeln!(s, "0.00 0.00 0.00 1/{} {}", self.others().count() + 1, self.next_pid);
                 None
             }
             ("filesystems", _) => {

@@ -1,9 +1,10 @@
 //! Shares a pool of threads between virtual machines.
 //!
 //! Each VM gets CPU time in proportion to its weight while more want to run
-//! than there are threads, and at most `cpus` of one thread. Time is measured,
-//! so a busy VM cannot take more than its share from the others. Any thread can
-//! run any VM; there is nothing to balance.
+//! than there are threads, and at most `cpus` threads. Time is measured, so a
+//! busy VM cannot take more than its share from the others, no matter how many
+//! CPUs it uses. Any thread can run any CPU of any VM; there is nothing to
+//! balance.
 
 use crate::vm::Step;
 use std::collections::BTreeMap;
@@ -15,17 +16,19 @@ use std::time::{Duration, Instant};
 const BURST: f64 = 50.0;
 
 pub trait Run: Send + Sync {
-    /// Run one slice. Never called from two threads at a time.
-    fn step(&self) -> Step;
+    /// Run one slice of a CPU. Never called from two threads at a time for
+    /// the same one.
+    fn step(&self, cpu: usize) -> Step;
     /// It was removed.
     fn ended(&self);
 }
 
 struct Entry {
     task: Arc<dyn Run>,
-    ready: bool,
-    running: bool,
-    /// Run it then even if nothing happens.
+    /// One bit for each CPU
+    ready: u32,
+    running: u32,
+    /// Run the first CPU then even if nothing happens.
     timer: Option<Instant>,
     /// Virtual time: milliseconds divided by weight
     time: f64,
@@ -33,6 +36,7 @@ struct Entry {
     used: f64,
     tokens: f64,
     at: Instant,
+    /// The VM has as many CPUs, rounded up.
     cpus: f64,
     weight: f64,
 }
@@ -76,7 +80,7 @@ impl Scheduler {
         }
         s.next += 1;
         let (id, time) = (s.next, s.now);
-        let e = Entry { task, ready: false, running: false, timer: None, time, used: 0.0, tokens: BURST, at: Instant::now(), cpus, weight };
+        let e = Entry { task, ready: 0, running: 0, timer: None, time, used: 0.0, tokens: BURST, at: Instant::now(), cpus, weight };
         s.entries.insert(id, e);
         id
     }
@@ -92,15 +96,20 @@ impl Scheduler {
         let now = s.now;
         if let Some(e) = s.entries.get_mut(&id) {
             (e.cpus, e.weight, e.time) = (cpus, weight, now);
+            // What it used under another limit does not count.
+            (e.tokens, e.at) = (BURST, Instant::now());
         }
         self.shared.change.notify_all();
     }
     /// Something changed: run the VM soon.
     pub fn wake(&self, id: u64) {
+        self.wake_cpu(id, 0);
+    }
+    pub fn wake_cpu(&self, id: u64, cpu: usize) {
         let mut s = self.shared.state.lock().unwrap();
         let now = s.now;
-        if let Some(e) = s.entries.get_mut(&id).filter(|e| !e.ready) {
-            e.ready = true;
+        if let Some(e) = s.entries.get_mut(&id).filter(|e| e.ready >> cpu & 1 == 0) {
+            e.ready |= 1 << cpu;
             // Waiting does not save up time, but those who waited run first.
             e.time = e.time.max(now - 1.0);
             self.shared.change.notify_one();
@@ -139,12 +148,9 @@ impl Shared {
             for (id, e) in &mut s.entries {
                 if e.timer.is_some_and(|t| t <= now) {
                     e.timer = None;
-                    e.ready = true;
+                    e.ready |= 1;
                 }
-                if e.running {
-                    continue;
-                }
-                let at = if !e.ready {
+                let at = if e.ready & !e.running == 0 {
                     e.timer
                 } else if let Some(d) = e.delay(now) {
                     Some(now + d)
@@ -170,24 +176,29 @@ impl Shared {
             s.now = s.now.max(time);
             let e = s.entries.get_mut(&id).unwrap();
             // Others may set it again while it runs.
-            (e.ready, e.running, e.timer) = (false, true, None);
+            let cpu = (e.ready & !e.running).trailing_zeros() as usize;
+            e.ready &= !(1 << cpu);
+            e.running |= 1 << cpu;
+            if cpu == 0 {
+                e.timer = None;
+            }
             let task = e.task.clone();
             drop(s);
 
             let began = Instant::now();
-            let r = task.step();
+            let r = task.step(cpu);
             let ms = began.elapsed().as_secs_f64() * 1e3;
             drop(task);
 
             s = self.state.lock().unwrap();
             let Some(e) = s.entries.get_mut(&id) else { continue };
-            e.running = false;
+            e.running &= !(1 << cpu);
             e.used += ms;
             e.tokens -= ms;
             e.time += ms / e.weight;
             match r {
-                Step::Again => e.ready = true,
-                Step::Wait => {}
+                Step::Again => e.ready |= 1 << cpu,
+                Step::Wait | Step::Others => {}
                 Step::Until(t) => e.timer = Some(t),
             }
         }
@@ -197,7 +208,7 @@ impl Shared {
 impl Entry {
     /// Time until it may run under its CPU limit.
     fn delay(&mut self, now: Instant) -> Option<Duration> {
-        if self.cpus >= 1.0 {
+        if self.cpus.fract() == 0.0 {
             return None;
         }
         self.tokens = BURST.min(self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * 1e3 * self.cpus);

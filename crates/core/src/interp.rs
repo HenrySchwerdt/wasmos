@@ -1,9 +1,10 @@
 //! The interpreter loop.
 
 use crate::frames::pool;
-use crate::insn::{Insn, Op};
+use crate::insn::{Insn, Op, SLOTS};
 use crate::jit::{self, jit, Jit, Miss};
-use crate::mm::{decode_slot, Mm, Trap, CTLB_MASK, TLB_MASK};
+use crate::mm::{decode_run, Mm, Trap, CTLB_MASK, TLB_MASK};
+use crate::smp::smp;
 use crate::{fp, vector};
 
 /// Vector register size in bytes (VLEN = 256).
@@ -24,6 +25,16 @@ pub struct Cpu {
     /// Load reservation: address and value, size 0 if there is none.
     pub resv: (u64, u64, u8),
     pub v: [u8; 32 * VLENB],
+
+    // Notes of compiled code:
+    /// Memory that a region had no translation for: address, and its size * 2
+    /// + 1 if it will be written, or 0.
+    pub wanted: [u64; 2],
+    /// Page boundary inside the last range that had no single translation, or 0
+    pub miss: u64,
+    /// Entry of the region that returned to the interpreter last
+    pub last: u64,
+    pub trap: Option<Trap>,
 }
 
 impl Default for Cpu {
@@ -39,6 +50,10 @@ impl Default for Cpu {
             vcsr: 0,
             resv: (0, 0, 0),
             v: [0; 32 * VLENB],
+            wanted: [0; 2],
+            miss: 0,
+            last: 0,
+            trap: None,
         }
     }
 }
@@ -65,17 +80,26 @@ fn canon_s(v: f32) -> u64 {
 
 /// Run until something needs the kernel. `budget` counts taken jumps.
 pub fn run(cpu: &mut Cpu, mm: &mut Mm, budget: i32) -> Exit {
-    pool().dead_code.clear();
-    if jit().enabled() {
+    pool().reap();
+    mm.begin();
+    let compile = jit().enabled();
+    if compile {
         jit().tick();
-        let e = run_loop::<true>(cpu, mm, budget);
-        if e == Exit::Budget {
-            jit().sample(cpu.pc, mm);
-        }
-        e
-    } else {
-        run_loop::<false>(cpu, mm, budget)
     }
+    let open = smp().live;
+    if open {
+        mm.free = true;
+        smp().open();
+    }
+    let e = if compile { run_loop::<true>(cpu, mm, budget) } else { run_loop::<false>(cpu, mm, budget) };
+    if open {
+        smp().close();
+        mm.free = false;
+    }
+    if compile && e == Exit::Budget {
+        jit().sample(cpu.pc, mm);
+    }
+    e
 }
 
 fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exit {
@@ -132,7 +156,9 @@ fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exi
                     return Exit::Budget;
                 }
                 if JIT {
-                    jit().touch(mm, pva, base, ip);
+                    if jit().touch(ip) {
+                        jit::request(mm, pva, base, ip);
+                    }
                 }
             }};
         }
@@ -226,27 +252,34 @@ fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exi
 
         goto_pc!(cpu.pc);
         if JIT {
-            jit().touch(mm, pva, base, ip);
+            if jit().touch(ip) {
+                        jit::request(mm, pva, base, ip);
+                    }
         }
 
         loop {
-            let i = &*ip;
+            // At once, because others may replace it. Without the JIT there is
+            // only one CPU.
+            let i = &if JIT { Insn::get(ip) } else { core::ptr::read(ip) };
             let (a, b) = (i.rs1, i.rs2);
             match i.op {
                 Op::Undecoded => {
-                    decode_slot(base, (ip as usize - base as usize) / 8);
+                    let _g = mm.guard();
+                    decode_run(base, (ip as usize - base as usize) / 8);
                 }
                 Op::PageEnd => {
                     let t = pc!();
                     goto_pc!(t);
                     if JIT {
-                        jit().touch(mm, pva, base, ip);
+                        if jit().touch(ip) {
+                        jit::request(mm, pva, base, ip);
+                    }
                     }
                 }
                 Op::Jit => {
                     mm.stale = false;
                     budget = jit::call(i.imm, cpu, budget, pva, mm);
-                    if let Some(t) = jit().take_trap() {
+                    if let Some(t) = cpu.trap.take() {
                         return Exit::Trap(t);
                     }
                     if budget < 0 {
@@ -255,15 +288,23 @@ fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exi
                     let from = pc!();
                     let missed = jit().take_miss(cpu, mm);
                     goto_pc!(cpu.pc);
-                    if missed != Miss::Filled && cpu.pc == from && (*ip).op == Op::Jit && Jit::original(base, (ip as usize - base as usize) / 8).is_memory() {
+                    let n = (ip as usize - base as usize) / 8;
+                    let first = if missed != Miss::Filled && cpu.pc == from && n < SLOTS {
+                        let _g = mm.guard();
+                        Jit::original(base, n).filter(|i| i.is_memory())
+                    } else {
+                        None
+                    };
+                    if let Some(first) = first {
                         // It could not do its first memory access. Run that
                         // instruction from a copy, in the same pose as above.
-                        let n = (ip as usize - base as usize) / 8;
-                        cross[0] = Jit::original(base, n);
+                        cross[0] = first;
                         base = cross.as_ptr().wrapping_sub(n);
                         ip = cross.as_ptr();
                     } else if JIT && missed == Miss::None {
-                        jit().touch(mm, pva, base, ip);
+                        if jit().touch(ip) {
+                        jit::request(mm, pva, base, ip);
+                    }
                     }
                 }
                 Op::Cross => {
@@ -577,7 +618,7 @@ fn run_loop<const JIT: bool>(cpu: &mut Cpu, mm: &mut Mm, mut budget: i32) -> Exi
                     if let Err(t) = r {
                         trap!(t);
                     }
-                    if pool().dead_code.is_empty() {
+                    if !mm.dropped {
                         ip = ip.add(2);
                     } else {
                         goto_pc!(pc!() + 4);

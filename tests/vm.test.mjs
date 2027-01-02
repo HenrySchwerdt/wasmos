@@ -64,6 +64,17 @@ test('a snapshot carries running programs', async () => {
   );
   assert.deepEqual(answers, ['42a\n', '42b\n']);
 });
+test('file locks', async () => {
+  const count = 'for i in 1 2 3; do (for j in $(seq 15); do (flock 9; n=$(cat c); echo $((n + 1)) > c) 9> l; done) & done; wait; cat c';
+  assert.equal((await run(`cd /tmp; echo 0 > c; ${count}`)).stdout, '45\n');
+  const taken = 'exec 9> l; flock 9; (flock -n 9 && echo same); flock -n l true || echo taken; exec 9>&-; flock -n l echo free';
+  assert.equal((await run(`cd /tmp; ${taken}`)).stdout, 'same\ntaken\nfree\n');
+  // Those of fcntl, for ranges and processes
+  const perl = `use Fcntl; open F, '+>', 'f'; sub l { fcntl F, $_[0], pack('s s x4 q q i x4', $_[1], 0, $_[2], $_[3], 0) or return 'no'; 'yes' }
+    print l(F_SETLK, F_WRLCK, 0, 10); if (!fork) { print l(F_SETLK, F_WRLCK, 5, 1), l(F_SETLK, F_WRLCK, 10, 5); exit } wait;
+    print l(F_SETLK, F_WRLCK, 10, 5); l(F_SETLK, F_UNLCK, 0, 6); if (!fork) { print l(F_SETLK, F_WRLCK, 5, 1), l(F_SETLK, F_RDLCK, 6, 1); exit } wait`;
+  assert.equal((await run(`cd /tmp; perl -e '$|=1;' -e "$P"`, { env: { P: perl } })).stdout, 'yesnoyesyesyesno');
+});
 test('find ends in /proc and stays on one file system', async () => {
   const vm = await createVM();
   const r = await vm.exec('find /proc/self/task | grep -c /task; find / -xdev | grep -c ^/proc/; find / >/dev/null 2>&1; echo end', { timeout: 20000 });

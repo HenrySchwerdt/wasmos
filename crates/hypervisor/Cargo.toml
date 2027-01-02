@@ -13,4 +13,4 @@ getrandom = "0.3"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time"] }
 wasmtime = { version = "52.0.1", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "incremental-cache"] }
-rustix = { version = "1", features = ["param"] }
+rustix = { version = "1", features = ["param", "mm"] }

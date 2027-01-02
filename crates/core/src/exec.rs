@@ -240,8 +240,8 @@ impl Kernel {
         let files = t.files.borrow().clone();
         t.files = std::rc::Rc::new(std::cell::RefCell::new(files));
         for f in &mut t.files.borrow_mut().fds {
-            if f.as_ref().is_some_and(|f| f.1) {
-                *f = None;
+            if let Some((f, _)) = f.take_if(|f| f.1) {
+                crate::lock::closed(t.pid, &f);
             }
         }
         let base = path.rsplit(|b| *b == b'/').next().unwrap();

@@ -3,6 +3,7 @@
 //! Blocking is done by restarting: a system call that cannot finish leaves the
 //! program counter in place and is tried again once something has changed.
 
+use crate::smp::smp;
 use crate::abi::*;
 use crate::file::*;
 use crate::frames::pool;
@@ -19,6 +20,8 @@ use std::rc::{Rc, Weak};
 // --- globals -------------------------------------------------------------------
 
 static mut HOST: Option<Box<dyn Host>> = None;
+/// Nanoseconds after which a program gets a CPU of its own
+const LONG: u64 = 1_000_000;
 static mut GEN: u64 = 1;
 
 pub fn host() -> &'static mut dyn Host {
@@ -88,7 +91,7 @@ impl MmRef {
     }
     #[allow(clippy::mut_from_ref)]
     pub fn get(&self) -> &mut Mm {
-        // SAFETY: single threaded; callers do not hold two at the same time.
+        // SAFETY: callers hold the lock and do not hold two at the same time.
         unsafe { &mut *self.0.get() }
     }
     pub fn id(&self) -> usize {
@@ -135,6 +138,8 @@ pub struct Task {
     pub woken: bool,
     /// Bytes already written by a blocked write.
     pub progress: usize,
+    /// Nanoseconds that it ran so far
+    pub ran: u64,
     pub name: [u8; 16],
 }
 
@@ -183,7 +188,8 @@ pub struct Kernel {
     pub fork_retry: i32,
     pub fork_waits: bool,
     last_evict: u64,
-    last_tid: i32,
+    /// Tasks whose programs run without the lock. They are not in `tasks`.
+    running: Vec<*mut Task>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -217,7 +223,7 @@ impl Kernel {
             fork_retry: 0,
             fork_waits: false,
             last_evict: 0,
-            last_tid: 0,
+            running: Vec::new(),
         };
         k.populate();
         Some(k)
@@ -253,10 +259,25 @@ impl Kernel {
             // Translations double the package lists. Everything is in memory
             // and disposable, so syncing and the sandbox user gain nothing.
             ("/etc/apt/apt.conf.d/99wasmos", "Acquire::Languages \"none\";\nAPT::Sandbox::User \"root\";\nDPkg::Options { \"--force-unsafe-io\"; };\n"),
-            ("/sys/devices/system/cpu/online", "0\n"),
-            ("/sys/devices/system/cpu/possible", "0\n"),
         ] {
             self.put_file(p.as_bytes(), s.as_bytes(), 0o644);
+        }
+        self.list_cpus();
+    }
+
+    /// How many CPUs the guest sees and the host may run it on.
+    pub fn set_cpus(&mut self, n: usize) {
+        let n = n.clamp(1, crate::smp::MAX);
+        if n != smp().count {
+            smp().count = n;
+            self.list_cpus();
+        }
+    }
+    fn list_cpus(&mut self) {
+        let n = smp().count;
+        let list = if n > 1 { format!("0-{}\n", n - 1) } else { "0\n".into() };
+        for f in ["online", "possible", "present"] {
+            self.put_file(format!("/sys/devices/system/cpu/{f}").as_bytes(), list.as_bytes(), 0o444);
         }
     }
 
@@ -362,6 +383,7 @@ impl Kernel {
             futex: None,
             woken: false,
             progress: 0,
+            ran: 0,
             name: [0; 16],
         });
         self.procs.insert(pid, Proc {
@@ -433,7 +455,7 @@ impl Kernel {
         loop {
             self.next_pid = if self.next_pid >= 4_000_000 { 2 } else { self.next_pid + 1 };
             let p = self.next_pid;
-            if !self.procs.contains_key(&p) && !self.tasks.contains_key(&p) {
+            if !self.procs.contains_key(&p) && !self.others().any(|t| t.tid == p) {
                 return p;
             }
         }
@@ -479,52 +501,119 @@ impl Kernel {
 
     // --- scheduler -------------------------------------------------------------
 
+    /// All tasks except the one that makes a system call now.
+    pub fn others(&self) -> impl Iterator<Item = &Task> {
+        // SAFETY: a running task stays where it is until it has the lock. Its
+        // program only changes registers and, with the lock, memory.
+        self.tasks.values().map(|t| &**t).chain(self.running.iter().map(|t| unsafe { &**t }))
+    }
+
+    /// Send a signal to one of `others`. Returns its process.
+    pub fn post(&mut self, tid: i32, signals: u64) -> Option<i32> {
+        if let Some(t) = self.tasks.get_mut(&tid) {
+            t.pending |= signals;
+            return Some(t.pid);
+        }
+        // SAFETY: as in `others`
+        let t = self.running.iter().map(|t| unsafe { &mut **t }).find(|t| t.tid == tid)?;
+        t.pending |= signals;
+        Some(t.pid)
+    }
+
+    /// Is there something to do for a task, and may it run next to the others?
+    fn ready(&self, t: &Task, now: u64) -> bool {
+        let go = match t.state {
+            State::Ready => true,
+            State::Blocked(g) => g != gen() || t.deadline.is_some_and(|d| d <= now),
+            State::Dead => false,
+        };
+        let (id, shared) = (t.mm.id(), t.mm.get().shared);
+        // SAFETY: as in `others`
+        go && !self.running.iter().map(|r| unsafe { &(**r).mm }).any(|m| m.id() == id || (shared && m.get().shared))
+    }
+
     /// Run for about `slice_ns`, but not more than `turns` turns. Some
     /// platforms stop the clock while code runs, so time alone is not enough.
-    pub fn run(&mut self, slice_ns: u64, mut turns: u32) -> Status {
-        let end = mono_ns() + slice_ns;
+    pub fn run(&mut self, slice_ns: u64, turns: u32) -> Status {
+        // SAFETY: there is no other CPU.
+        unsafe { Self::run_on(self, 0, false, slice_ns, turns) }
+    }
+
+    /// The same for one of several CPUs; `others` if more of them are busy.
+    ///
+    /// # Safety
+    /// This CPU must have the lock. While programs run, others use the kernel.
+    pub unsafe fn run_on(this: *mut Kernel, cpu: usize, others: bool, slice_ns: u64, turns: u32) -> Status {
+        smp().enter(cpu, others);
+        let r = Self::slice(this, cpu, slice_ns, turns);
+        smp().leave(cpu);
+        r
+    }
+
+    unsafe fn slice(this: *mut Kernel, cpu: usize, slice_ns: u64, mut turns: u32) -> Status {
+        let begin = mono_ns();
         loop {
             let now = mono_ns();
-            self.fire_timers(now);
-            let ids: Vec<i32> = self.tasks.keys().copied().collect();
+            (*this).fire_timers(now);
+            let ids: Vec<i32> = (*this).tasks.keys().copied().collect();
             let mut ran = false;
             for id in ids {
-                let Some(t) = self.tasks.get(&id) else { continue };
-                let go = match t.state {
-                    State::Ready => true,
-                    State::Blocked(g) => g != gen() || t.deadline.is_some_and(|d| d <= now),
-                    State::Dead => false,
-                };
-                if !go {
+                let k = &mut *this;
+                if !k.tasks.get(&id).is_some_and(|t| k.ready(t, now)) {
                     continue;
                 }
-                let mut t = self.tasks.remove(&id).unwrap();
+                let mut t = k.tasks.remove(&id).unwrap();
                 turns = turns.saturating_sub(1);
-                ran |= self.step(&mut t);
+                ran |= Self::step(this, &mut *t, cpu);
+                let k = &mut *this;
                 if t.state == State::Dead {
-                    self.finish_task(t);
+                    k.finish_task(t);
                 } else {
-                    self.tasks.insert(id, t);
+                    k.tasks.insert(id, t);
                 }
                 if pool().oom {
-                    self.out_of_memory();
+                    k.out_of_memory();
                 }
-                self.hang_up();
+                k.hang_up();
+                if smp().stops(cpu) {
+                    return Status::Running;
+                }
+                if smp().count > 1 {
+                    k.share();
+                }
             }
-            self.evict();
-            if self.tasks.is_empty() {
+            let k = &mut *this;
+            k.evict();
+            if k.tasks.is_empty() && k.running.is_empty() {
                 return Status::Empty;
             }
             let now = mono_ns();
             if !ran {
-                let next = self.next_deadline();
-                if next.is_none_or(|d| d > now) && !self.tasks.values().any(|t| matches!(t.state, State::Blocked(g) if g != gen())) {
+                let next = k.next_deadline();
+                // Some may have to wait for what another CPU runs. That one
+                // will look after them.
+                let due = k.running.is_empty() && next.is_some_and(|d| d <= now);
+                if !due && !k.tasks.values().any(|t| k.ready(t, now)) {
                     return Status::Idle(next);
                 }
             }
-            if now >= end || turns == 0 {
+            if now >= begin + slice_ns || turns == 0 {
                 return Status::Running;
             }
+        }
+    }
+
+    /// Get help if several programs are busy. Those that are done soon do most
+    /// of their work in the kernel, which only one CPU can run.
+    fn share(&self) {
+        if self.tasks.len() < 2 {
+            return;
+        }
+        let now = mono_ns();
+        let n = self.tasks.values().filter(|t| t.ran > LONG && t.state == State::Ready && self.ready(t, now)).count();
+        if n > 1 {
+            smp().live = true;
+            host().wake((n - 1).min(smp().count - 1));
         }
     }
 
@@ -536,6 +625,7 @@ impl Kernel {
         } else {
             image().evict();
         }
+        pool().flushes += 1;
         for t in self.tasks.values() {
             t.mm.get().flush_tlb();
         }
@@ -552,14 +642,14 @@ impl Kernel {
         self.reclaim(false);
         // A little room, so that a process near the limit gets on.
         // A fork can fail, so nobody has to die for it.
-        if p.used() + p.extra + p.limit / 64 < p.limit || fork {
+        if p.used() + p.extra + p.limit / 64 < p.limit + p.coming() || fork {
             return;
         }
         let dying = |p: &Proc| p.exit.is_none() && p.pending >> (SIGKILL - 1) & 1 == 1;
         if self.procs.values().any(dying) {
             return;
         }
-        if let Some(pid) = self.tasks.values().max_by_key(|t| t.mm.get().own_pages()).map(|t| t.pid) {
+        if let Some(pid) = self.others().max_by_key(|t| t.mm.get().own_pages()).map(|t| t.pid) {
             self.oom_kills += 1;
             self.signal_proc(pid, SIGKILL, (0, 0x80, 0));
         }
@@ -578,7 +668,7 @@ impl Kernel {
     fn next_deadline(&self) -> Option<u64> {
         let t = self.tasks.values().filter_map(|t| t.deadline);
         let a = self.procs.values().map(|p| p.alarm.0).filter(|a| *a != 0);
-        let f = self.tasks.values().flat_map(|t| {
+        let f = self.others().flat_map(|t| {
             let fds = t.files.borrow();
             fds.fds.iter().flatten().filter_map(|(f, _)| match &f.kind {
                 FileKind::Timer(e, _) if e.get() > mono_ns() => Some(e.get()),
@@ -596,7 +686,7 @@ impl Kernel {
             self.signal_proc(pid, SIGALRM, (0, 0x80, 0));
         }
         // A timerfd that expires must wake its readers.
-        for t in self.tasks.values() {
+        for t in self.others() {
             for (f, _) in t.files.borrow().fds.iter().flatten() {
                 if let FileKind::Timer(e, _) = &f.kind {
                     if e.get() != 0 && e.get() <= now && now - e.get() < 1_000_000_000 {
@@ -608,10 +698,16 @@ impl Kernel {
     }
 
     /// Give one task a turn. Returns whether it made progress.
-    fn step(&mut self, t: &mut Task) -> bool {
-        if t.tid != self.last_tid {
+    ///
+    /// # Safety
+    /// See `run_on`. `task` must not be in `tasks`.
+    unsafe fn step(this: *mut Kernel, task: *mut Task, cpu: usize) -> bool {
+        // Others use both while the program runs, so these are made again after it.
+        let (mut k, mut t) = (&mut *this, &mut *task);
+        let mm = t.mm.get();
+        if mm.last_tid != t.tid || mm.shared {
             t.cpu.resv.2 = 0;
-            self.last_tid = t.tid;
+            mm.last_tid = t.tid;
         }
         if t.vfork_wait {
             t.state = State::Blocked(gen());
@@ -619,7 +715,7 @@ impl Kernel {
         }
         let was_blocked = t.state != State::Ready;
         t.state = State::Ready;
-        if self.deliver_signals(t, was_blocked) && t.state == State::Dead {
+        if k.deliver_signals(t, was_blocked) && t.state == State::Dead {
             return true;
         }
         let start = mono_ns();
@@ -627,19 +723,24 @@ impl Kernel {
         // Jumps per turn; a few milliseconds of work at most.
         for _ in 0..64 {
             let g = gen();
+            k.running.push(task);
             let e = interp::run(&mut t.cpu, t.mm.get(), 200_000);
+            (k, t) = (&mut *this, &mut *task);
+            k.running.retain(|r| *r != task);
             match e {
                 Exit::Ecall => {
-                    self.syscalls += 1;
+                    k.syscalls += 1;
                     let pc = t.cpu.pc;
-                    match self.syscall(t) {
+                    // Since now nobody else changes anything.
+                    let g = gen();
+                    match k.syscall(t) {
                         Ok(v) => {
                             t.cpu.x[10] = v as u64;
-                            self.done(t, pc);
+                            k.done(t, pc);
                         }
                         Err(Stop::Err(e)) => {
                             t.cpu.x[10] = -(e as i64) as u64;
-                            self.done(t, pc);
+                            k.done(t, pc);
                         }
                         Err(Stop::Jump) => {
                             t.deadline = None;
@@ -649,11 +750,11 @@ impl Kernel {
                             if t.state == State::Ready {
                                 // A signal that the call just unblocked must
                                 // not wait for the next event.
-                                let p = self.procs.get(&t.pid).map_or(0, |p| p.pending);
+                                let p = k.procs.get(&t.pid).map_or(0, |p| p.pending);
                                 let now = (t.pending | p) & !t.mask != 0;
                                 t.state = State::Blocked(if now { 0 } else { g });
                             }
-                            self.charge(t, start);
+                            k.charge(t, start);
                             return progress;
                         }
                     }
@@ -666,53 +767,54 @@ impl Kernel {
                     }
                 }
                 Exit::Budget => {
-                    self.charge(t, start);
+                    k.charge(t, start);
                     return true;
                 }
-                Exit::Ebreak => self.fault_signal(t, SIGTRAP, t.cpu.pc),
+                Exit::Ebreak => k.fault_signal(t, SIGTRAP, t.cpu.pc),
                 Exit::Trap(Trap::Chunk(c)) => {
                     image().request(c);
                     t.state = State::Blocked(g);
-                    self.charge(t, start);
+                    k.charge(t, start);
                     return progress;
                 }
                 Exit::Trap(Trap::Oom) => {
                     t.state = State::Blocked(g);
-                    self.charge(t, start);
+                    k.charge(t, start);
                     return progress;
                 }
                 Exit::Trap(Trap::Ill) => {
-                    if self.trace {
+                    if k.trace {
                         let mut b = [0; 4];
                         let _ = t.mm.get().read(t.cpu.pc, &mut b);
                         eprintln!("[{}] illegal instruction {:08x} at {:x}", t.tid, u32::from_le_bytes(b), t.cpu.pc);
                     }
-                    self.fault_signal(t, SIGILL, t.cpu.pc)
+                    k.fault_signal(t, SIGILL, t.cpu.pc)
                 }
                 Exit::Trap(Trap::Segv(a)) => {
-                    if self.trace {
+                    if k.trace {
                         eprintln!("[{}] segfault at {:x}, pc {:x}", t.tid, a, t.cpu.pc);
                         for (i, r) in t.cpu.x[1..32].iter().enumerate() {
                             eprint!("x{}={r:x}{}", i + 1, if i % 8 == 7 { "\n" } else { " " });
                         }
                         eprintln!();
                     }
-                    self.fault_signal(t, SIGSEGV, a)
+                    k.fault_signal(t, SIGSEGV, a)
                 }
-                Exit::Trap(Trap::Bus(a)) => self.fault_signal(t, SIGBUS, a),
+                Exit::Trap(Trap::Bus(a)) => k.fault_signal(t, SIGBUS, a),
             }
             progress = true;
-            self.deliver_signals(t, false);
-            if t.state == State::Dead {
+            k.deliver_signals(t, false);
+            if t.state == State::Dead || smp().stops(cpu) {
                 break;
             }
         }
-        self.charge(t, start);
+        k.charge(t, start);
         true
     }
 
-    fn charge(&mut self, t: &Task, start: u64) {
+    fn charge(&mut self, t: &mut Task, start: u64) {
         let d = mono_ns() - start;
+        t.ran += d;
         if let Some(p) = self.procs.get_mut(&t.pid) {
             p.cpu_ns += d;
         }
@@ -763,6 +865,7 @@ impl Kernel {
         let (ppid, top) = (p.ppid, p.top);
         p.alarm = (0, 0);
         p.console = None;
+        crate::lock::process_gone(pid);
         bump();
         // Orphans belong to nobody and vanish when they end.
         let zombies: Vec<i32> = self.procs.iter().filter(|(_, c)| c.ppid == pid && c.exit.is_some() && c.threads == 0).map(|(k, _)| *k).collect();
